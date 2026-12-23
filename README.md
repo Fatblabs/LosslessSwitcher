@@ -15,16 +15,19 @@ The [release workflow](.github/workflows/macos-release.yml) packages an ad-hoc s
 
 ## Download
 
-The recommended way to install LosslessSwitcher is from the GitHub **Releases** page.
+For a personal install, use `~/Applications` (the **Applications** folder in your home folder). Create it in Finder if needed. Use `/Applications` instead to make the app available to all users of the Mac. [Apple's folder guide](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/FileSystemProgrammingGuide/FileSystemOverview/FileSystemOverview.html)
 
-1. Open the repository on GitHub.
-2. Click **Releases** on the right side of the repository page.
-3. Download the latest release asset.
-4. Open the downloaded app or archive.
-5. Move **LosslessSwitcher.app** to your **Applications** folder.
-6. Launch the app and allow any required macOS permissions.
+1. On macOS 15 or later, download the **macOS ZIP** and its matching **.sha256** file from [Releases](https://github.com/Fatblabs/LosslessSwitcher/releases/latest), not GitHub's **Source code** archives. No Xcode is needed. To compile your own copy instead, see [Build from Source](#build-from-source).
+2. With both files in the same folder, run this in Terminal from that folder (example for v1.2.0):
 
-If macOS blocks the app, see **Build from Source** below.
+   ```bash
+   shasum -a 256 -c LosslessSwitcher-v1.2.0-macOS.zip.sha256
+   ```
+
+   Substitute the downloaded checksum filename for other versions. Expect `OK`. If verification fails, stop. A matching checksum confirms the ZIP matches the supplied checksum, not the publisher's identity.
+3. Double-click the ZIP in Finder to extract **LosslessSwitcher.app**. Quit any running copy, then move the extracted app to your chosen Applications folder **before** opening it.
+4. Open the installed app. If macOS can't verify the developer, only proceed if you trust the download. After the first blocked attempt, go to **System Settings > Privacy & Security > Open Anyway** for LosslessSwitcher, if available, and confirm. Do not override malware or damaged-app warnings. [Apple's guidance](https://support.apple.com/en-us/102445)
+5. Follow [Apple Music Automation](#apple-music-automation) below.
 
 ---
 
@@ -49,7 +52,7 @@ If macOS blocks the app, see **Build from Source** below.
 - **Menu bar mode**
   - Optional menu bar item.
   - Optional menu-bar-only mode.
-  - Quick access to Auto mode, Match Now, current source, current output format, and settings.
+  - Quick access to Auto mode, Match, current source, current output format, and settings.
 
 - **Launch at login**
   - Optional login item support.
@@ -107,14 +110,11 @@ Actual support depends on your DAC, audio interface, or output device.
 
 ## Requirements
 
-- macOS 15 or later for release archives (14.6 or later for local Xcode builds)
+- macOS 15 or later for the release ZIP (Intel and Apple silicon). The local Xcode target has a minimum deployment version of macOS 14.6.
 - Apple Music app
 - A DAC, audio interface, or output device with multiple supported sample rates
 - Apple Music Automation permission
-- Console log access may be required for the most accurate live stream format detection
-- Xcode, only if building from source
-
-Because the app uses AppleScript automation and system audio APIs, permissions may be requested by macOS the first time the app tries to read Apple Music or monitor audio behavior.
+- For source builds only: full Xcode on a [compatible version of macOS](https://developer.apple.com/xcode/system-requirements). The Mac running Xcode may need a newer OS than the built app.
 
 ---
 
@@ -122,19 +122,15 @@ Because the app uses AppleScript automation and system audio APIs, permissions m
 
 ### Apple Music Automation
 
-LosslessSwitcher needs permission to control/read Apple Music metadata.
+1. Open **Music** and the installed copy of **LosslessSwitcher**. If **Menu Bar Only** is enabled, click the waveform icon in the menu bar and choose **Show**.
+2. Click **Allow** when macOS asks whether LosslessSwitcher can control Music. If no prompt appears and detection isn't working, keep Music open and click **Request Music Access** at the bottom of the main window.
+3. If you previously denied access, go to **System Settings > Privacy & Security > Automation**, expand **LosslessSwitcher** and enable **Music**. Return to the app and click **Match Now** during playback. [Apple's Automation guide](https://support.apple.com/guide/mac-help/allow-apps-to-automate-and-control-other-apps-mchl108e1718/mac)
 
-If detection fails with an automation permission error:
-
-1. Open **System Settings**
-2. Go to **Privacy & Security**
-3. Open **Automation**
-4. Find **LosslessSwitcher**
-5. Enable access to **Music**
+To start the app automatically, enable **Preferences > Launch at Login** in the installed copy.
 
 ### Console / Log Access
 
-The live format monitor uses `/usr/bin/log stream` to read relevant Apple Music/CoreAudio/CoreMedia messages. Depending on your macOS privacy settings, the app may need additional permission to access log data.
+The live format monitor uses `/usr/bin/log stream` to read relevant Apple Music/CoreAudio/CoreMedia messages. Log availability varies by macOS version. If monitoring fails, check **Activity** for **Console Log Access Failed**.
 
 ---
 
@@ -143,11 +139,11 @@ The live format monitor uses `/usr/bin/log stream` to read relevant Apple Music/
 1. Connect your DAC or audio interface.
 2. Set it as the default macOS output device.
 3. Open LosslessSwitcher.
-4. Enable **Auto**.
+4. Check that the top-right switch shows **Auto Match** (on by default).
 5. Play a track in Apple Music.
 6. The app will detect the source format and switch the output device when the target format is supported.
 
-For manual control, use the **Manual Rate** section to switch to any supported rate reported by the current default output device.
+For manual control, use the **Manual Rates** section to switch to any supported rate reported by the current default output device.
 
 **Match Now** requests a one-time match even with Auto off. An unverified streaming rate is not applied. **Rate only** means the sample rate matches but the requested bit depth is different or unavailable.
 
@@ -159,28 +155,33 @@ On normal **Quit**, the app attempts to restore connected outputs it changed, pr
 
 ## Build from Source
 
-For normal users, download the latest app from the **Releases** tab instead. These steps are for developers who want to build the project manually.
+For a local install, open the full Xcode app once and complete its setup. Check that `xcodebuild -version` reports Xcode. The [standalone Command Line Tools](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/) do not include `xcodebuild`. If needed, select Xcode under **Xcode > Settings > Locations > Command Line Tools**.
 
-1. Clone the repository:
+1. In Terminal, clone the repository. If you already have a checkout, go to its root and skip to step 2.
 
    ```bash
-   git clone https://github.com/Fatblabs/LosslessSwitcher.git
+   git clone --depth 1 https://github.com/Fatblabs/LosslessSwitcher.git
    cd LosslessSwitcher
    ```
 
-2. Open `LosslessSwitcher.xcodeproj` in Xcode.
-
-3. Select the **LosslessSwitcher** scheme.
-
-4. Build and run:
+2. Build a locally signed Release app. No developer team or paid signing certificate is needed:
 
    ```bash
-   Command + R
+   xcodebuild -project LosslessSwitcher.xcodeproj -scheme LosslessSwitcher \
+     -configuration Release -destination 'generic/platform=macOS' \
+     -derivedDataPath .build/local CODE_SIGN_IDENTITY=- \
+     CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO build
    ```
 
-5. Start playing music in Apple Music.
+3. After **BUILD SUCCEEDED**, reveal the app in Finder:
 
-6. Click **Request Music Access** or **Match Now** if the app does not detect the current track immediately.
+   ```bash
+   open -R .build/local/Build/Products/Release/LosslessSwitcher.app
+   ```
+
+4. Quit any running copy. Copy **LosslessSwitcher.app** into `~/Applications` for your account or `/Applications` for all users. Open that copy and follow [Apple Music Automation](#apple-music-automation).
+
+**Testing without installing:** Open `LosslessSwitcher.xcodeproj` in Xcode, select **LosslessSwitcher > My Mac**, then press **Command-R**. This runs the build in place; it doesn't install it. Local builds currently show version `1.0` because only the release workflow sets the version from the Git tag.
 
 ### Regression tests
 
@@ -190,7 +191,7 @@ Run `swift test` from the repository root on macOS with Swift 6.2 or later. The 
 
 - **Preview:** In GitHub Actions, select **Build and Release macOS App** and **Run workflow**. Enter a numeric version such as `1.2.0` (default `0.0.0`). Download the ZIP and checksum from the run's artifacts. Manual runs never publish.
 - **Publish:** Push a new `vX.Y.Z` tag on the intended commit. After tests and universal build checks pass, the workflow creates a GitHub release with generated notes. It does not replace existing releases.
-- **Verify:** Place the ZIP and its `.sha256` file in the same folder. From that folder run `shasum -a 256 -c LosslessSwitcher-v1.2.0-macOS.zip.sha256`, substituting the downloaded filename.
+- **Verify:** Follow the checksum step under [Download](#download).
 
 ---
 
@@ -212,15 +213,17 @@ The main window includes:
   - Number of reported sample-rate modes
   - Bit-depth preference selector
 
-- **Manual Rate**
+- **Manual Rates**
   - One-click buttons for supported sample rates
 
-- **Settings**
-  - Show Menu Bar Item
+- **Preferences**
+  - Menu Bar Item
   - Menu Bar Only
   - Launch at Login
-  - Remembered song count
-  - Clear Song Memory
+
+- **Memory**
+  - Cache Current View
+  - Song Memory count and Clear button
 
 - **Activity**
   - Recent detection and switching events
@@ -233,9 +236,9 @@ The menu bar window provides quick access to:
 - Current source format
 - Current output device format
 - Bit-depth preference
-- Match Now
-- Main window
-- Settings
+- Match
+- Show (opens the main window)
+- Preferences and memory controls
 - Quit
 
 ---
@@ -297,7 +300,7 @@ LosslessSwitcher/
 - Confirm the DAC or audio interface is the default output device.
 - Confirm the device supports the target sample rate.
 - Try clicking **Refresh Devices**.
-- Try using **Manual Rate** to confirm that CoreAudio allows switching.
+- Try using **Manual Rates** to confirm that CoreAudio allows switching.
 
 ### Unsupported rate message
 
