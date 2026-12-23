@@ -2,150 +2,124 @@ name: Build and Release macOS App
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Preview version (X.Y.Z). Manual builds never publish."
+        type: string
+        default: "0.0.0"
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 env:
-  CONFIGURATION: Release
-  XCODE_PROJECT: LosslessSwitcher.xcodeproj
-  XCODE_SCHEME: LosslessSwitcher
   APP_NAME: LosslessSwitcher
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
 
 jobs:
-  build-and-release:
-    name: Build macOS app and publish GitHub release
-    runs-on: macos-15
-
+  build:
+    if: github.event.deleted != true
+    runs-on: macos-26
+    timeout-minutes: 20
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          ref: ${{ github.ref }}
-
-      - name: Debug Xcode project
+      - name: Resolve version
+        env:
+          PREVIEW_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-
-          echo "Current directory:"
-          pwd
-
-          echo "Git ref:"
-          echo "$GITHUB_REF"
-          echo "$GITHUB_REF_NAME"
-
-          echo "Repository files:"
-          ls -la
-
-          echo "Finding Xcode projects:"
-          find . -maxdepth 4 -name "*.xcodeproj" -print
-
-          echo "Checking project:"
-          ls -la "$XCODE_PROJECT"
-
-          echo "Checking project.pbxproj:"
-          test -f "$XCODE_PROJECT/project.pbxproj"
-          ls -la "$XCODE_PROJECT/project.pbxproj"
-
-          echo "Available Xcode schemes:"
-          xcodebuild -list -project "$XCODE_PROJECT"
-
-      - name: Build macOS app
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          TAG_NAME="${GITHUB_REF_NAME}"
-
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG_NAME="manual-build-${GITHUB_RUN_NUMBER}"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            label="$GITHUB_REF_NAME"
+            version="${label#v}"
+          else
+            label="manual-build-$GITHUB_RUN_NUMBER"
+            version="${PREVIEW_VERSION:-0.0.0}"
           fi
-
-          VERSION="${TAG_NAME#v}"
-          DERIVED_DATA_PATH="$RUNNER_TEMP/DerivedData"
-
-          echo "Building: $TAG_NAME"
-          echo "Version: $VERSION"
-          echo "Project: $XCODE_PROJECT"
-          echo "Scheme: $XCODE_SCHEME"
-          echo "Configuration: $CONFIGURATION"
-          echo "Deployment target: $MACOSX_DEPLOYMENT_TARGET"
-
-          xcodebuild clean build \
-            -project "$XCODE_PROJECT" \
-            -scheme "$XCODE_SCHEME" \
-            -configuration "$CONFIGURATION" \
-            -destination "generic/platform=macOS" \
-            -derivedDataPath "$DERIVED_DATA_PATH" \
-            MARKETING_VERSION="$VERSION" \
-            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
-            MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
-
-          APP_PATH="$(find "$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION" -maxdepth 1 -name "$APP_NAME.app" -type d | head -n 1)"
-
-          if [ -z "$APP_PATH" ]; then
-            echo "::error::Could not find built app named $APP_NAME.app"
-            echo "Available .app bundles:"
-            find "$DERIVED_DATA_PATH/Build/Products" -name "*.app" -type d -print || true
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a vX.Y.Z tag or an X.Y.Z preview version."
             exit 1
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=$APP_NAME-$label-macOS.zip" >> "$GITHUB_ENV"
 
-          echo "Built app:"
-          echo "$APP_PATH"
-
-          mkdir -p release
-
-          ZIP_NAME="${APP_NAME}-${TAG_NAME}-macOS.zip"
-          ZIP_PATH="release/$ZIP_NAME"
-
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
-
-          shasum -a 256 "$ZIP_PATH" > "$ZIP_PATH.sha256"
-
-          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "ZIP_PATH=$ZIP_PATH" >> "$GITHUB_ENV"
-          echo "CHECKSUM_PATH=$ZIP_PATH.sha256" >> "$GITHUB_ENV"
-
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          name: LosslessSwitcher-macOS-build
-          path: |
-            ${{ env.ZIP_PATH }}
-            ${{ env.CHECKSUM_PATH }}
+          persist-credentials: false
 
-      - name: Create or update GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Run regression tests
+        run: swift test
+
+      - name: Build and verify universal app
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          derived="$RUNNER_TEMP/DerivedData"
+          xcodebuild -quiet build \
+            -project "$APP_NAME.xcodeproj" \
+            -scheme "$APP_NAME" \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$derived" \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            MACOSX_DEPLOYMENT_TARGET=15.0 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+            CODE_SIGN_IDENTITY=-
 
-          RELEASE_TITLE="$APP_NAME $TAG_NAME"
+          app="$derived/Build/Products/Release/$APP_NAME.app"
+          plist="$app/Contents/Info.plist"
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "$VERSION" ]]
+          [[ "$(plutil -extract CFBundleVersion raw "$plist")" == "$GITHUB_RUN_NUMBER" ]]
+          for arch in arm64 x86_64; do
+            lipo "$app/Contents/MacOS/$APP_NAME" -verify_arch "$arch"
+          done
+          codesign --verify --strict --verbose "$app"
 
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            echo "Release already exists for $TAG_NAME. Uploading assets with overwrite."
-            gh release upload "$TAG_NAME" \
-              "$ZIP_PATH" \
-              "$CHECKSUM_PATH" \
-              --clobber
-          else
-            echo "Creating release for $TAG_NAME."
-            gh release create "$TAG_NAME" \
-              "$ZIP_PATH" \
-              "$CHECKSUM_PATH" \
-              --title "$RELEASE_TITLE" \
-              --notes "Automated macOS build for $APP_NAME $TAG_NAME." \
-              --verify-tag
-          fi
+          mkdir -p release
+          cd release
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$ZIP_NAME"
+          shasum -a 256 "$ZIP_NAME" > "$ZIP_NAME.sha256"
+
+      - name: Upload ZIP and checksum
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.APP_NAME }}-macOS-build-${{ github.run_attempt }}
+          path: |
+            release/${{ env.ZIP_NAME }}
+            release/${{ env.ZIP_NAME }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: release
+
+      - name: Publish new release without replacing existing assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip="$APP_NAME-$GITHUB_REF_NAME-macOS.zip"
+          sha256sum --check "$zip.sha256"
+          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$APP_NAME $GITHUB_REF_NAME" --generate-notes

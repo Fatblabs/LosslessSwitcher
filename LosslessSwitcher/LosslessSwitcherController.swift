@@ -8,7 +8,10 @@ import ServiceManagement
 final class LosslessSwitcherController: NSObject, ObservableObject {
     @Published var isAutoSwitchEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(isAutoSwitchEnabled, forKey: Defaults.autoSwitchEnabled)
+            defaults.set(isAutoSwitchEnabled, forKey: Defaults.autoSwitchEnabled)
+            detectionGeneration += 1
+            pendingMatch = nil
+            didSearchCurrentTrack = false
             syncLiveFormatMonitor()
             if isAutoSwitchEnabled {
                 matchCurrentTrackNow()
@@ -18,7 +21,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
 
     @Published var bitDepthPreference: BitDepthPreference {
         didSet {
-            UserDefaults.standard.set(bitDepthPreference.rawValue, forKey: Defaults.bitDepthPreference)
+            defaults.set(bitDepthPreference.rawValue, forKey: Defaults.bitDepthPreference)
             if isAutoSwitchEnabled {
                 lastAppliedSignature = nil
                 matchCurrentTrackNow()
@@ -28,7 +31,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
 
     @Published var isMenuBarEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(isMenuBarEnabled, forKey: Defaults.menuBarEnabled)
+            defaults.set(isMenuBarEnabled, forKey: Defaults.menuBarEnabled)
             if !isMenuBarEnabled, isMenuBarOnlyModeEnabled {
                 isMenuBarOnlyModeEnabled = false
             }
@@ -37,11 +40,11 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
 
     @Published var isMenuBarOnlyModeEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(isMenuBarOnlyModeEnabled, forKey: Defaults.menuBarOnlyModeEnabled)
+            defaults.set(isMenuBarOnlyModeEnabled, forKey: Defaults.menuBarOnlyModeEnabled)
             if isMenuBarOnlyModeEnabled, !isMenuBarEnabled {
                 isMenuBarEnabled = true
             }
-            MainWindowPresenter.applyUserPreferences()
+            onMenuBarModeChanged?()
         }
     }
 
@@ -61,27 +64,35 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
         static let menuBarOnlyModeEnabled = "menuBarOnlyModeEnabled"
     }
 
-    private let audioManager = CoreAudioDeviceManager()
-    private let musicDetector = MusicSourceDetector()
-    private let formatCache = TrackFormatCache()
+    var onMenuBarModeChanged: (() -> Void)?
+    private let defaults: UserDefaults
+    private let audioManager: CoreAudioDeviceManager
+    private let musicDetector: MusicPlayback
+    private let formatCache: TrackFormatCache
+    private let makeProbe: () -> ConsoleAudioFormatStreamProbe
     private let liveFormatMonitor = LiveConsoleAudioFormatMonitor()
     private let detectionQueue = DispatchQueue(label: "LosslessSwitcher.MusicDetection", qos: .userInitiated)
     private var timer: Timer?
     private var isDetectionInFlight = false
+    private var detectionGeneration = 0
+    private var pendingMatch: Bool?
+    private var isTerminating = false
+    private var activeProbe: ConsoleAudioFormatStreamProbe?
     private var lastAppliedSignature: String?
     private var lastObservedSourceSignature: String?
     private var lastObservedTrackIdentity: String?
     private var lastConsoleError: String?
-    private var lastLiveFormat: DetectedAudioFormat?
-    private var lastLiveFormatDate: Date?
     private var lastLiveFormatLogSignature: String?
     private var isLiveFormatMonitorActive = false
     private var liveFormatMonitorStartedAt: Date?
     private var liveFormatMonitorSuppressedTrackIdentity: String?
     private var lastDeviceRefreshDate = Date.distantPast
-    private var lastHistoricalScanDate = Date.distantPast
+    private var didSearchCurrentTrack = false
+    private var outputChangeNumber = 0
     private var lastInactiveDetectionDate = Date.distantPast
-    private var lastObservedTrackChangeDate = Date.distantPast
+    private var earliestFormatDate = Date.distantPast
+    private var lastAcceptedFormatDate = Date.distantPast
+    private var lastProbeEnd = Date.distantPast
     private var isMusicPlaybackActive = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
@@ -90,33 +101,39 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     private let playbackPollInterval: TimeInterval = 5
     private let inactiveDetectionInterval: TimeInterval = 8
     private let deviceRefreshInterval: TimeInterval = 20
-    private let historicalScanInterval: TimeInterval = 20
     private let liveFormatMonitorTimeout: TimeInterval = 12
-    private let midTrackDownshiftProtectionDelay: TimeInterval = 8
     private let maximumProbeTrackCount = 200
     private let probeTrackTimeout: TimeInterval = 8
     private let probePlaybackStartTimeout: TimeInterval = 4
     private let probePlaybackSettleDuration: TimeInterval = 0.65
 
-    private struct DetectionSnapshot: Sendable {
-        let musicResult: MusicDetectionResult
-        let consoleFormat: DetectedAudioFormat?
-        let consoleError: String?
-        let detectedAt: Date
-    }
-
     private struct LibraryProbeResult: Sendable {
         let scan: MusicLibraryTrackScan
         let metadataStoredCount: Int
         let probedSources: [DetectedAudioSource]
-        let fallbackSources: [DetectedAudioSource]
         let failedProbeCount: Int
         let skippedProbeCount: Int
         let probeError: String?
+        let restoreError: String?
     }
 
-    override init() {
-        let defaults = UserDefaults.standard
+    override convenience init() {
+        self.init(defaults: .standard, audioManager: CoreAudioDeviceManager(),
+                  musicDetector: MusicSourceDetector(), formatCache: TrackFormatCache())
+    }
+
+    init(
+        defaults: UserDefaults,
+        audioManager: CoreAudioDeviceManager,
+        musicDetector: MusicPlayback,
+        formatCache: TrackFormatCache,
+        makeProbe: @escaping () -> ConsoleAudioFormatStreamProbe = { ConsoleAudioFormatStreamProbe() }
+    ) {
+        self.defaults = defaults
+        self.audioManager = audioManager
+        self.musicDetector = musicDetector
+        self.formatCache = formatCache
+        self.makeProbe = makeProbe
         isAutoSwitchEnabled = Self.boolDefault(
             Defaults.autoSwitchEnabled,
             defaultValue: true,
@@ -139,12 +156,16 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
         super.init()
 
         cachedTrackCount = formatCache.count
+    }
+
+    func start() {
+        guard timer == nil, !isTerminating else { return }
         refreshLaunchAtLoginStatus()
         configureLiveFormatMonitor()
         configureMusicNotifications()
         refreshDevices()
         startMonitoring()
-        syncLiveFormatMonitor()
+        detectMusic(forceSwitch: false)
     }
 
     private static func boolDefault(
@@ -155,7 +176,9 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
         defaults.object(forKey: key) == nil ? defaultValue : defaults.bool(forKey: key)
     }
 
-    deinit {
+    func prepareForTermination() -> Bool {
+        guard !isTerminating else { return activeProbe != nil }
+        isTerminating = true
         timer?.invalidate()
         pendingImmediateDetection?.cancel()
         workspaceObservers.forEach {
@@ -164,7 +187,11 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
         distributedObservers.forEach {
             DistributedNotificationCenter.default().removeObserver($0)
         }
-        liveFormatMonitor.stop()
+        activeProbe?.stop()
+        clearPlaybackState(status: "Stopped")
+        audioManager.restoreOutputs()
+        formatCache.flush()
+        return activeProbe != nil
     }
 
     var supportedRatesForDefaultDevice: [Double] {
@@ -196,8 +223,16 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     func refreshDevices() {
         lastDeviceRefreshDate = Date()
         do {
-            defaultOutputDevice = try audioManager.defaultOutputDevice()
+            let device = try audioManager.defaultOutputDevice()
+            if defaultOutputDevice != device {
+                if defaultOutputDevice?.uid != device.uid {
+                    lastAppliedSignature = nil
+                }
+                defaultOutputDevice = device
+            }
         } catch {
+            if defaultOutputDevice != nil { defaultOutputDevice = nil }
+            lastAppliedSignature = nil
             lastSwitchStatus = error.localizedDescription
             appendLog(title: "Device Refresh Failed", detail: error.localizedDescription, isError: true)
         }
@@ -210,18 +245,27 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
 
         defaultOutputDevice = AudioDevice(
             id: device.id,
+            uid: device.uid,
             name: device.name,
             isDefaultOutput: device.isDefaultOutput,
             currentSampleRate: sampleRate,
-            currentBitDepth: bitDepth ?? device.currentBitDepth,
+            currentBitDepth: device.currentBitDepth,
             supportedSampleRates: device.supportedSampleRates
         )
-    }
 
-    private func reconcileOutputDeviceSoon() {
+        outputChangeNumber += 1
+        let change = outputChangeNumber
         [0.35, 1.0].forEach { delay in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.refreshDevices()
+                guard let self, !self.isTerminating, self.outputChangeNumber == change else { return }
+                self.refreshDevices()
+                guard delay == 1.0, let output = self.defaultOutputDevice, output.uid == device.uid,
+                      !self.isLibraryCacheScanInProgress else { return }
+                if abs(output.currentSampleRate - sampleRate) > 0.5 || (bitDepth != nil && bitDepth != output.currentBitDepth) {
+                    let actual = formatLabel(sampleRate: output.currentSampleRate, bitDepth: output.currentBitDepth)
+                    self.lastSwitchStatus = "Output reports \(actual)"
+                    self.appendLog(title: "Output Format", detail: self.lastSwitchStatus, isError: false)
+                }
             }
         }
     }
@@ -235,11 +279,13 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     }
 
     func requestMusicAccess() {
+        guard !isLibraryCacheScanInProgress else { return }
         detectorStatus = "Requesting Music access..."
-        detectMusic(forceSwitch: true)
+        detectMusic(forceSwitch: false)
     }
 
     func matchCurrentTrackNow() {
+        guard !isLibraryCacheScanInProgress else { return }
         detectorStatus = "Checking Music..."
         detectMusic(forceSwitch: true)
     }
@@ -254,27 +300,36 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
                     self?.appendLog(title: "Open Music Failed", detail: errorMessage, isError: true)
                 } else {
                     self?.detectorStatus = "Music opened"
-                    self?.detectMusic(forceSwitch: true)
+                    self?.detectMusic(forceSwitch: false)
                 }
             }
         }
     }
 
     func setManualSampleRate(_ sampleRate: Double) {
+        guard !isTerminating, let device = defaultOutputDevice else { return }
+        detectionGeneration += 1
+        pendingMatch = nil
         do {
             let targetBitDepth = bitDepthPreference.targetBitDepth
             let changed = try audioManager.apply(
+                to: device,
                 sampleRate: sampleRate,
                 preferredBitDepth: targetBitDepth
             )
-            showPendingOutputFormat(sampleRate: sampleRate, bitDepth: targetBitDepth)
-            reconcileOutputDeviceSoon()
+            if changed {
+                showPendingOutputFormat(sampleRate: sampleRate, bitDepth: targetBitDepth)
+            } else {
+                refreshDevices()
+            }
+            let actualDepth = defaultOutputDevice?.currentBitDepth
             lastSwitchStatus = changed
-                ? "Switched to \(formatLabel(sampleRate: sampleRate, bitDepth: targetBitDepth))"
-                : "Already at \(formatLabel(sampleRate: sampleRate, bitDepth: targetBitDepth))"
+                ? "Requested \(formatLabel(sampleRate: sampleRate, bitDepth: targetBitDepth))"
+                : "Output at \(formatLabel(sampleRate: sampleRate, bitDepth: actualDepth))"
             appendLog(title: "Manual Switch", detail: lastSwitchStatus, isError: false)
             lastAppliedSignature = nil
         } catch {
+            refreshDevices()
             lastSwitchStatus = error.localizedDescription
             appendLog(title: "Manual Switch Failed", detail: error.localizedDescription, isError: true)
         }
@@ -303,28 +358,32 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     }
 
     func clearFormatCache() {
-        formatCache.clear()
+        guard !isLibraryCacheScanInProgress else { return }
+        do {
+            try formatCache.clear()
+        } catch {
+            appendLog(title: "Clear Failed", detail: error.localizedDescription, isError: true)
+            return
+        }
         cachedTrackCount = formatCache.count
         appendLog(title: "Song Memory Cleared", detail: "Removed all cached song formats", isError: false)
     }
 
     func cacheCurrentMusicView() {
-        cacheLibraryScope(.currentView)
-    }
-
-    private func cacheLibraryScope(_ scope: MusicLibraryCacheScope) {
-        guard !isLibraryCacheScanInProgress else {
+        guard !isTerminating, !isLibraryCacheScanInProgress else {
             return
         }
 
         isLibraryCacheScanInProgress = true
-        lastSwitchStatus = "Scanning \(scope.label.lowercased())..."
+        detectionGeneration += 1
+        pendingMatch = nil
+        lastSwitchStatus = "Scanning current view..."
         pendingImmediateDetection?.cancel()
         stopLiveFormatMonitor()
 
         let detector = musicDetector
         detectionQueue.async { [weak self] in
-            let result = detector.scanTracks(scope: scope)
+            let result = detector.scanCurrentView()
 
             DispatchQueue.main.async { [weak self] in
                 self?.finishLibraryCacheScan(result)
@@ -333,17 +392,14 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     }
 
     private func finishLibraryCacheScan(_ result: MusicLibraryTrackScanResult) {
+        guard !isTerminating else { return }
         switch result {
         case .success(let scan):
             let cacheableTracks = scan.tracks.filter(\.isSampleRateReliable)
             let metadataStoredCount = formatCache.storeAll(cacheableTracks)
             cachedTrackCount = formatCache.count
 
-            let probeCandidates = scan.tracks.filter { source in
-                !source.isSampleRateReliable
-                    && !source.persistentID.isEmpty
-                    && formatCache.format(for: source) == nil
-            }
+            let probeCandidates = formatCache.probeCandidates(in: scan.tracks)
 
             guard !probeCandidates.isEmpty else {
                 isLibraryCacheScanInProgress = false
@@ -401,36 +457,41 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
         let maximumProbeTrackCount = maximumProbeTrackCount
         let probePlaybackStartTimeout = probePlaybackStartTimeout
         let probePlaybackSettleDuration = probePlaybackSettleDuration
+        let formatProbe = makeProbe()
+        activeProbe = formatProbe
 
         detectionQueue.async { [weak self] in
             let snapshot = detector.capturePlaybackSnapshot()
             let probeTargets = Array(candidates.prefix(maximumProbeTrackCount))
             let skippedProbeCount = max(candidates.count - probeTargets.count, 0)
-            let formatProbe = ConsoleAudioFormatStreamProbe()
-            let probeStartError = formatProbe.start()
+            let probeStartError = snapshot == nil ? "Could not save Music playback state" : formatProbe.start()
             var probedSources: [DetectedAudioSource] = []
-            var fallbackSources: [DetectedAudioSource] = []
             var failedProbeCount = 0
             var probeError = probeStartError
-            var hasObservedFormat = false
+            var attemptedPlayback = false
 
             if probeStartError != nil {
                 failedProbeCount = probeTargets.count
             } else {
                 for (index, source) in probeTargets.enumerated() {
+                    if let error = formatProbe.errorMessage {
+                        probeError = error
+                        failedProbeCount += probeTargets.count - index
+                        break
+                    }
                     DispatchQueue.main.async { [weak self] in
                         self?.lastSwitchStatus = "Probing \(index + 1) of \(probeTargets.count)..."
                     }
 
                     formatProbe.reset()
                     let startedAt = Date()
+                    attemptedPlayback = true
                     if let error = detector.playTrack(
                         persistentID: source.persistentID,
                         confirmationTimeout: probePlaybackStartTimeout,
                         settleDuration: probePlaybackSettleDuration
                     ) {
                         failedProbeCount += 1
-                        NSLog("LosslessSwitcher stream probe failed for \(source.displayTitle): \(error)")
                         if Self.shouldAbortProbe(afterPlaybackError: error) {
                             probeError = error
                             failedProbeCount += max(probeTargets.count - index - 1, 0)
@@ -440,36 +501,34 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
                     }
 
                     if let format = formatProbe.waitForFormat(after: startedAt, timeout: probeTrackTimeout) {
-                        hasObservedFormat = true
                         probedSources.append(source.withConsoleFormat(format))
                     } else if let error = formatProbe.errorMessage {
                         probeError = error
                         failedProbeCount += probeTargets.count - index
                         break
-                    } else if hasObservedFormat,
-                              let fallbackSource = Self.metadataFallbackSource(for: source) {
-                        fallbackSources.append(fallbackSource)
                     } else {
                         failedProbeCount += 1
                     }
                 }
             }
 
+            formatProbe.stop()
+            var restoreError: String?
+            if attemptedPlayback, let snapshot {
+                DispatchQueue.main.async { [weak self] in
+                    self?.lastSwitchStatus = "Restoring Music..."
+                }
+                restoreError = detector.restorePlayback(snapshot)
+            }
             let result = LibraryProbeResult(
                 scan: scan,
                 metadataStoredCount: metadataStoredCount,
                 probedSources: probedSources,
-                fallbackSources: fallbackSources,
                 failedProbeCount: failedProbeCount,
                 skippedProbeCount: skippedProbeCount,
-                probeError: probeError
+                probeError: probeError,
+                restoreError: restoreError
             )
-
-            DispatchQueue.main.async { [weak self] in
-                self?.lastSwitchStatus = "Restoring Music..."
-            }
-            formatProbe.stop()
-            detector.restorePlayback(snapshot)
 
             DispatchQueue.main.async { [weak self] in
                 self?.finishLibraryProbe(result)
@@ -486,38 +545,19 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
             || normalizedError.contains("did not start")
     }
 
-    nonisolated private static func metadataFallbackSource(
-        for source: DetectedAudioSource
-    ) -> DetectedAudioSource? {
-        guard source.sampleRate > 0 else {
-            return nil
-        }
-
-        return DetectedAudioSource(
-            appName: source.appName,
-            title: source.title,
-            artist: source.artist,
-            album: source.album,
-            kind: source.kind,
-            cloudStatus: source.cloudStatus,
-            persistentID: source.persistentID,
-            sampleRate: source.sampleRate,
-            bitDepth: source.bitDepth,
-            bitRate: source.bitRate,
-            formatSource: "Music metadata fallback",
-            isSampleRateReliable: true,
-            sampleRateNote: nil
-        )
-    }
-
     private func finishLibraryProbe(_ result: LibraryProbeResult) {
+        activeProbe = nil
         isLibraryCacheScanInProgress = false
 
         let probedStoredCount = formatCache.storeAll(result.probedSources)
-        let fallbackStoredCount = formatCache.storeAll(result.fallbackSources)
+        if isTerminating {
+            formatCache.flush()
+            NSApplication.shared.reply(toApplicationShouldTerminate: true)
+            return
+        }
         cachedTrackCount = formatCache.count
 
-        let totalStoredCount = result.metadataStoredCount + probedStoredCount + fallbackStoredCount
+        let totalStoredCount = result.metadataStoredCount + probedStoredCount
         let limitedSuffix = result.scan.scannedTrackCount < result.scan.totalTrackCount
             ? " Scanned first \(result.scan.scannedTrackCount) of \(result.scan.totalTrackCount)."
             : ""
@@ -529,13 +569,18 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
             : ""
         let errorSuffix = result.probeError.map { " Probe monitor: \($0)" } ?? ""
 
-        lastSwitchStatus = "\(result.scan.scope.label) cache updated: \(totalStoredCount) new"
+        let restoreNote = result.restoreError.map { "Playback restore failed: \($0). " } ?? ""
+        lastSwitchStatus = result.restoreError == nil
+            ? "\(result.scan.scope.label) cache updated: \(totalStoredCount) new"
+            : "Music playback could not be restored"
         appendLog(
             title: "\(result.scan.scope.label) Cached",
-            detail: "\(result.scan.name): \(result.metadataStoredCount) metadata, \(probedStoredCount) live, \(fallbackStoredCount) fallback.\(failedSuffix)\(skippedSuffix)\(limitedSuffix)\(errorSuffix)",
-            isError: result.failedProbeCount > 0 && totalStoredCount == 0
+            detail: "\(restoreNote)\(result.scan.name): \(result.metadataStoredCount) metadata, \(probedStoredCount) live.\(failedSuffix)\(skippedSuffix)\(limitedSuffix)\(errorSuffix)",
+            isError: result.restoreError != nil || result.probeError != nil || (result.failedProbeCount > 0 && totalStoredCount == 0)
         )
-        syncLiveFormatMonitor()
+        lastProbeEnd = Date()
+        earliestFormatDate = lastProbeEnd
+        detectMusic(forceSwitch: false)
     }
 
     func refreshLaunchAtLoginStatus() {
@@ -543,21 +588,16 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     }
 
     private func startMonitoring() {
-        let timer = Timer(
-            timeInterval: playbackPollInterval,
-            target: self,
-            selector: #selector(pollTimerFired(_:)),
-            userInfo: nil,
-            repeats: true
-        )
+        let timer = Timer(timeInterval: playbackPollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollTimerFired() }
+        }
+        timer.tolerance = 0.5
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    @objc private func pollTimerFired(_ timer: Timer) {
+    private func pollTimerFired() {
         refreshDevicesIfStale()
-        syncLiveFormatMonitor()
-
         guard !isLibraryCacheScanInProgress else {
             return
         }
@@ -574,49 +614,43 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     }
 
     private func detectMusic(forceSwitch: Bool) {
-        guard !isDetectionInFlight, !isLibraryCacheScanInProgress else {
+        guard !isTerminating, !isLibraryCacheScanInProgress else { return }
+        guard !isDetectionInFlight else {
+            pendingMatch = (pendingMatch ?? false) || forceSwitch
             return
         }
 
         isDetectionInFlight = true
-        let shouldScanHistoricalLogs = shouldScanHistoricalLogs(forceSwitch: forceSwitch)
+        let generation = detectionGeneration
         let detector = musicDetector
-
         detectionQueue.async { [weak self] in
-            let musicResult = detector.detect()
-            var consoleFormat: DetectedAudioFormat?
-            var consoleError: String?
-
-            if case .playing = musicResult, shouldScanHistoricalLogs {
-                do {
-                    consoleFormat = try ConsoleAudioFormatDetector().detectRecentFormat()
-                } catch {
-                    consoleError = error.localizedDescription
-                }
-            }
-
-            let snapshot = DetectionSnapshot(
-                musicResult: musicResult,
-                consoleFormat: consoleFormat,
-                consoleError: consoleError,
-                detectedAt: Date()
-            )
-
+            let result = detector.detect()
             DispatchQueue.main.async { [weak self] in
-                self?.finishDetection(snapshot, forceSwitch: forceSwitch)
+                guard let self else { return }
+                self.isDetectionInFlight = false
+                guard !self.isTerminating, !self.isLibraryCacheScanInProgress else { return }
+                if generation == self.detectionGeneration {
+                    self.handle(result, forceSwitch: forceSwitch)
+                }
+                if let pending = self.pendingMatch {
+                    self.pendingMatch = nil
+                    self.detectMusic(forceSwitch: pending)
+                }
             }
         }
     }
 
     private func configureLiveFormatMonitor() {
         liveFormatMonitor.onFormat = { [weak self] format in
-            DispatchQueue.main.async {
-                self?.handleLiveFormat(format)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isLiveFormatMonitorActive,
+                      let started = self.liveFormatMonitorStartedAt, format.date >= started else { return }
+                self.handleLiveFormat(format)
             }
         }
 
         liveFormatMonitor.onError = { [weak self] message in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 self?.recordConsoleError(message)
             }
         }
@@ -628,7 +662,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
             forName: NSWorkspace.didLaunchApplicationNotification,
             object: NSWorkspace.shared,
             queue: .main
-        ) { notification in
+        ) { [weak self] notification in
             let bundleIdentifier = Self.notificationApplicationBundleIdentifier(notification)
             guard bundleIdentifier == "com.apple.Music" else {
                 return
@@ -643,15 +677,15 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
             forName: NSWorkspace.didTerminateApplicationNotification,
             object: NSWorkspace.shared,
             queue: .main
-        ) { notification in
+        ) { [weak self] notification in
             let bundleIdentifier = Self.notificationApplicationBundleIdentifier(notification)
             guard bundleIdentifier == "com.apple.Music" else {
                 return
             }
 
             Task { @MainActor [weak self] in
+                self?.detectionGeneration += 1
                 self?.clearPlaybackState(status: "Music is not running")
-                self?.stopLiveFormatMonitor()
             }
         }
 
@@ -668,7 +702,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
                 forName: name,
                 object: nil,
                 queue: .main
-            ) { _ in
+            ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.scheduleImmediateDetection(forceSwitch: false)
                 }
@@ -682,10 +716,12 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
 
     private func scheduleImmediateDetection(forceSwitch: Bool) {
         pendingImmediateDetection?.cancel()
-        guard !isLibraryCacheScanInProgress else {
+        guard !isTerminating, !isLibraryCacheScanInProgress else {
             return
         }
 
+        detectionGeneration += 1
+        stopLiveFormatMonitor()
         let workItem = DispatchWorkItem { [weak self] in
             self?.detectMusic(forceSwitch: forceSwitch)
         }
@@ -694,7 +730,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     }
 
     private func syncLiveFormatMonitor() {
-        guard isAutoSwitchEnabled, !isLibraryCacheScanInProgress, musicDetector.isMusicRunning, isMusicPlaybackActive else {
+        guard !isTerminating, isAutoSwitchEnabled, !isLibraryCacheScanInProgress, isMusicPlaybackActive else {
             stopLiveFormatMonitor()
             return
         }
@@ -726,11 +762,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
             return true
         }
 
-        if currentSource.isSampleRateReliable {
-            return false
-        }
-
-        return formatCache.format(for: currentSource) == nil
+        return currentSource.awaitsDecoder
     }
 
     private func startLiveFormatMonitor() {
@@ -753,130 +785,108 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
         liveFormatMonitor.stop()
     }
 
-    private func handleLiveFormat(_ format: DetectedAudioFormat) {
-        guard !isLibraryCacheScanInProgress else {
-            return
+    private func handleLiveFormat(_ format: DetectedAudioFormat, manual: Bool = false) {
+        guard !isTerminating, !isLibraryCacheScanInProgress, isAutoSwitchEnabled || manual,
+              let source = currentSource, source.awaitsDecoder,
+              format.date >= earliestFormatDate, format.date > lastAcceptedFormatDate else { return }
+        if format.source == "CoreAudio decoder" {
+            lastAcceptedFormatDate = format.date
         }
-
-        lastLiveFormat = format
-        lastLiveFormatDate = format.date
-
-        if let source = currentSource,
-           !shouldUseLiveFormat(format, for: source, detectedAt: format.date, wasExistingTrack: true, isFirstObservedTrack: false) {
-            return
-        }
-
+        let resolved = source.withConsoleFormat(format)
+        updateSource(resolved)
+        syncLiveFormatMonitor()
         maybeLogLiveFormat(format)
-
-        if let source = currentSource {
-            let resolvedSource = source.withConsoleFormat(format)
-            currentSource = resolvedSource
-            detectorStatus = "\(resolvedSource.appName) \(formatLabel(sampleRate: resolvedSource.sampleRate, bitDepth: resolvedSource.bitDepth))"
-            syncLiveFormatMonitor()
-        } else {
-            detectorStatus = "Music \(formatLabel(sampleRate: format.sampleRate, bitDepth: format.bitDepth))"
-        }
-
-        guard isAutoSwitchEnabled else {
-            return
-        }
-
-        switchTo(format: format, force: false)
+        rememberFormatIfPossible(resolved)
+        switchTo(source: resolved, force: manual)
     }
 
-    private func finishDetection(_ snapshot: DetectionSnapshot, forceSwitch: Bool) {
-        isDetectionInFlight = false
-        guard !isLibraryCacheScanInProgress else {
-            return
-        }
-
-        handle(snapshot, forceSwitch: forceSwitch)
-    }
-
-    private func handle(_ snapshot: DetectionSnapshot, forceSwitch: Bool) {
-        switch snapshot.musicResult {
-        case .playing(let source):
+    private func handle(_ result: MusicDetectionResult, forceSwitch: Bool) {
+        switch result {
+        case .playing(let source, let position):
             isMusicPlaybackActive = true
-            let resolvedSource = sourceWithBestAvailableFormat(from: source, snapshot: snapshot)
-            currentSource = resolvedSource
-            detectorStatus = "\(resolvedSource.appName) \(formatLabel(sampleRate: resolvedSource.sampleRate, bitDepth: resolvedSource.bitDepth))"
-            syncLiveFormatMonitor()
-            recordConsoleError(snapshot.consoleError)
-            maybeLogNewSource(resolvedSource)
-            rememberFormatIfPossible(resolvedSource)
+            let trackIdentity = identity(for: source)
+            let isNewTrack = lastObservedTrackIdentity != trackIdentity
+            if isNewTrack {
+                stopLiveFormatMonitor()
+                lastObservedTrackIdentity = trackIdentity
+                lastAppliedSignature = nil
+                liveFormatMonitorSuppressedTrackIdentity = nil
+                let lookback = min(8, max(0, position ?? 2) + 1)
+                earliestFormatDate = max(lastProbeEnd, Date().addingTimeInterval(-lookback))
+                didSearchCurrentTrack = false
+            }
 
-            if isAutoSwitchEnabled {
-                switchTo(source: resolvedSource, force: forceSwitch)
+            let resolved: DetectedAudioSource
+            if !isNewTrack, let currentSource, currentSource.isSampleRateReliable,
+               !source.isSampleRateReliable {
+                resolved = currentSource
+            } else {
+                resolved = formatCache.resolve(source)
+            }
+            let sourceChanged = isNewTrack || currentSource != resolved
+            updateSource(resolved)
+            syncLiveFormatMonitor()
+            if sourceChanged {
+                maybeLogNewSource(resolved)
+                rememberFormatIfPossible(resolved)
+            }
+            if isAutoSwitchEnabled || forceSwitch {
+                switchTo(source: resolved, force: forceSwitch)
+                if !resolved.isSampleRateReliable {
+                    searchRecentLogs(forceSwitch: forceSwitch)
+                }
             }
 
         case .inactive(let status):
             clearPlaybackState(status: status)
-            syncLiveFormatMonitor()
-
         case .failed(let message):
             clearPlaybackState(status: message)
-            syncLiveFormatMonitor()
-            if message == "Music is not running" {
-                return
-            } else {
+            if message != "Music is not running" {
                 appendLog(title: "Detector Failed", detail: message, isError: true)
             }
         }
     }
 
-    private func clearPlaybackState(status: String) {
-        isMusicPlaybackActive = false
-        currentSource = nil
-        detectorStatus = status
-        lastObservedSourceSignature = nil
-        lastObservedTrackIdentity = nil
+    private func updateSource(_ source: DetectedAudioSource) {
+        if currentSource != source { currentSource = source }
+        let status = "\(source.appName) \(formatLabel(sampleRate: source.sampleRate, bitDepth: source.bitDepth))"
+        if detectorStatus != status { detectorStatus = status }
     }
 
-    private func sourceWithBestAvailableFormat(
-        from source: DetectedAudioSource,
-        snapshot: DetectionSnapshot
-    ) -> DetectedAudioSource {
-        let trackIdentity = identity(for: source)
-        let wasExistingTrack = lastObservedTrackIdentity == trackIdentity
-        let isFirstObservedTrack = lastObservedTrackIdentity == nil
+    private func clearPlaybackState(status: String) {
+        stopLiveFormatMonitor()
+        isMusicPlaybackActive = false
+        if currentSource != nil { currentSource = nil }
+        if detectorStatus != status { detectorStatus = status }
+        lastAppliedSignature = nil
+        lastObservedSourceSignature = nil
+        lastObservedTrackIdentity = nil
+        lastLiveFormatLogSignature = nil
+        liveFormatMonitorSuppressedTrackIdentity = nil
+    }
 
-        if !wasExistingTrack {
-            lastObservedTrackIdentity = trackIdentity
-            lastObservedTrackChangeDate = snapshot.detectedAt
-            lastAppliedSignature = nil
-            liveFormatMonitorSuppressedTrackIdentity = nil
-            if isLiveFormatMonitorActive {
-                liveFormatMonitorStartedAt = snapshot.detectedAt
+    private func searchRecentLogs(forceSwitch: Bool) {
+        guard forceSwitch || !didSearchCurrentTrack else { return }
+        didSearchCurrentTrack = true
+        let generation = detectionGeneration
+        let track = lastObservedTrackIdentity
+        let start = earliestFormatDate
+        detectionQueue.async { [weak self] in
+            let result = Result { try ConsoleAudioFormatDetector().detectRecentFormat(after: start) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isTerminating, self.lastObservedTrackIdentity == track else { return }
+                guard generation == self.detectionGeneration else {
+                    self.didSearchCurrentTrack = false
+                    return
+                }
+                switch result {
+                case .success(let format):
+                    if let format { self.handleLiveFormat(format, manual: forceSwitch) }
+                case .failure(let error):
+                    self.recordConsoleError(error.localizedDescription)
+                }
             }
         }
-
-        if let consoleFormat = snapshot.consoleFormat,
-           shouldUseLiveFormat(
-            consoleFormat,
-            for: source,
-            detectedAt: snapshot.detectedAt,
-            wasExistingTrack: wasExistingTrack,
-            isFirstObservedTrack: isFirstObservedTrack
-           ) {
-            return source.withConsoleFormat(consoleFormat)
-        }
-
-        if let cachedFormat = formatCache.format(for: source) {
-            return source.withConsoleFormat(cachedFormat)
-        }
-
-        if let liveFormat = recentLiveFormat(at: snapshot.detectedAt),
-           shouldUseLiveFormat(
-            liveFormat,
-            for: source,
-            detectedAt: snapshot.detectedAt,
-            wasExistingTrack: wasExistingTrack,
-            isFirstObservedTrack: isFirstObservedTrack
-           ) {
-            return source.withConsoleFormat(liveFormat)
-        }
-
-        return source
     }
 
     private func switchTo(source: DetectedAudioSource, force: Bool) {
@@ -891,7 +901,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
             return
         }
 
-        if !force && !source.isSampleRateReliable {
+        if !source.isSampleRateReliable {
             lastAppliedSignature = context.signature
             let detail = source.sampleRateNote ?? "Music did not expose a reliable stream sample rate"
             lastSwitchStatus = "Waiting for reliable Music rate"
@@ -904,25 +914,6 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
             changedTitle: "Switched",
             matchedTitle: "Matched",
             detail: { "\(source.displayTitle) -> \($0)" }
-        )
-    }
-
-    private func switchTo(format: DetectedAudioFormat, force: Bool) {
-        let targetBitDepth = format.bitDepth ?? bitDepthPreference.targetBitDepth
-        guard let context = switchContext(
-            sampleRate: format.sampleRate,
-            bitDepth: targetBitDepth,
-            reliability: "reliable",
-            force: force
-        ) else {
-            return
-        }
-
-        applySwitch(
-            context,
-            changedTitle: "Live Switch",
-            matchedTitle: "Live Match",
-            detail: { "\($0) from \(format.source)" }
         )
     }
 
@@ -972,18 +963,22 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
 
         do {
             let changed = try audioManager.apply(
+                to: context.device,
                 sampleRate: context.sampleRate,
                 preferredBitDepth: context.bitDepth
             )
-            showPendingOutputFormat(sampleRate: context.sampleRate, bitDepth: context.bitDepth)
-            reconcileOutputDeviceSoon()
+            if changed {
+                showPendingOutputFormat(sampleRate: context.sampleRate, bitDepth: context.bitDepth)
+            } else if defaultOutputDevice?.currentSampleRate != context.sampleRate {
+                refreshDevices()
+            }
             lastAppliedSignature = context.signature
             lastSwitchStatus = changed
-                ? "Matched \(formatLabel(sampleRate: context.sampleRate, bitDepth: context.bitDepth))"
-                : "Already matched \(formatLabel(sampleRate: context.sampleRate, bitDepth: context.bitDepth))"
+                ? "Requested \(formatLabel(sampleRate: context.sampleRate, bitDepth: context.bitDepth))"
+                : "Output at \(formatLabel(sampleRate: context.sampleRate, bitDepth: defaultOutputDevice?.currentBitDepth))"
             appendLog(title: changed ? changedTitle : matchedTitle, detail: detail(lastSwitchStatus), isError: false)
         } catch {
-            lastAppliedSignature = context.signature
+            refreshDevices()
             lastSwitchStatus = error.localizedDescription
             appendLog(title: "Switch Failed", detail: error.localizedDescription, isError: true)
         }
@@ -1004,65 +999,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     }
 
     private func targetBitDepth(for source: DetectedAudioSource) -> Int? {
-        source.bitDepth ?? bitDepthPreference.targetBitDepth
-    }
-
-    private func shouldScanHistoricalLogs(forceSwitch: Bool) -> Bool {
-        if forceSwitch {
-            lastHistoricalScanDate = Date()
-            return true
-        }
-
-        guard shouldScanHistoricalLogsForFallback else {
-            return false
-        }
-
-        let now = Date()
-        guard now.timeIntervalSince(lastHistoricalScanDate) >= historicalScanInterval else {
-            return false
-        }
-
-        lastHistoricalScanDate = now
-        return true
-    }
-
-    private var shouldScanHistoricalLogsForFallback: Bool {
-        guard let lastLiveFormatDate else {
-            return true
-        }
-
-        return Date().timeIntervalSince(lastLiveFormatDate) > 8
-    }
-
-    private func recentLiveFormat(at date: Date) -> DetectedAudioFormat? {
-        guard let lastLiveFormat,
-              date.timeIntervalSince(lastLiveFormat.date) <= 8 else {
-            return nil
-        }
-
-        return lastLiveFormat
-    }
-
-    private func shouldUseLiveFormat(
-        _ format: DetectedAudioFormat,
-        for source: DetectedAudioSource,
-        detectedAt: Date,
-        wasExistingTrack: Bool,
-        isFirstObservedTrack: Bool
-    ) -> Bool {
-        let maximumAge: TimeInterval = wasExistingTrack || isFirstObservedTrack ? 8 : 3
-        guard detectedAt.timeIntervalSince(format.date) <= maximumAge else {
-            return false
-        }
-
-        if wasExistingTrack,
-           source.isSampleRateReliable,
-           format.sampleRate + 0.5 < source.sampleRate,
-           detectedAt.timeIntervalSince(lastObservedTrackChangeDate) > midTrackDownshiftProtectionDelay {
-            return false
-        }
-
-        return true
+        bitDepthPreference.targetBitDepth ?? source.bitDepth
     }
 
     private func identity(for source: DetectedAudioSource) -> String {
@@ -1075,7 +1012,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
         bitDepth: Int?,
         reliability: String
     ) -> String {
-        "\(device.id)-\(Int(sampleRate.rounded()))-\(bitDepth ?? 0)-\(reliability)"
+        "\(device.uid)-\(Int(sampleRate.rounded()))-\(bitDepth ?? 0)-\(reliability)"
     }
 
     private func maybeLogLiveFormat(_ format: DetectedAudioFormat) {
@@ -1095,7 +1032,7 @@ final class LosslessSwitcherController: NSObject, ObservableObject {
     private func rememberFormatIfPossible(_ source: DetectedAudioSource) {
         let previousCount = formatCache.count
         let didChange = formatCache.store(source)
-        cachedTrackCount = formatCache.count
+        if previousCount != formatCache.count { cachedTrackCount = formatCache.count }
 
         if didChange, formatCache.count > previousCount {
             appendLog(

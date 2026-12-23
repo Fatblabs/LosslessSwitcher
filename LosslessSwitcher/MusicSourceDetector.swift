@@ -2,17 +2,24 @@ import AppKit
 import Foundation
 
 enum MusicDetectionResult: Hashable, Sendable {
-    case playing(DetectedAudioSource)
+    case playing(DetectedAudioSource, position: TimeInterval?)
     case inactive(String)
     case failed(String)
 }
 
-final class MusicSourceDetector: @unchecked Sendable {
+nonisolated protocol MusicPlayback: Sendable {
+    func detect() -> MusicDetectionResult
+    func scanCurrentView() -> MusicLibraryTrackScanResult
+    func capturePlaybackSnapshot() -> MusicPlaybackSnapshot?
+    func playTrack(persistentID: String, confirmationTimeout: TimeInterval, settleDuration: TimeInterval) -> String?
+    func restorePlayback(_ snapshot: MusicPlaybackSnapshot) -> String?
+}
+
+// All instances and their cached scripts are used on the serial detection queue.
+nonisolated final class MusicSourceDetector: MusicPlayback, @unchecked Sendable {
     private let musicBundleIdentifier = "com.apple.Music"
-    private lazy var detectorScript = NSAppleScript(source: Self.detectorScriptSource)
-    private lazy var currentViewScanScript = NSAppleScript(source: Self.currentViewScanScriptSource)
-    private lazy var albumScanScript = NSAppleScript(source: Self.albumScanScriptSource)
-    private lazy var playlistScanScript = NSAppleScript(source: Self.playlistScanScriptSource)
+    private let detectorScript = NSAppleScript(source: MusicSourceDetector.detectorScriptSource)
+    private let currentViewScanScript = NSAppleScript(source: MusicSourceDetector.currentViewScanScriptSource)
 
     func detect() -> MusicDetectionResult {
         guard isMusicRunning else {
@@ -39,14 +46,10 @@ final class MusicSourceDetector: @unchecked Sendable {
         }
 
         let sampleRate = Double(descriptor.atIndex(2)?.int32Value ?? 0)
-        guard sampleRate > 0 else {
-            return .inactive("Music did not report a sample rate")
-        }
-
         let bitRateValue = descriptor.atIndex(3)?.int32Value ?? 0
         let kind = descriptor.atIndex(7)?.stringValue ?? ""
         let cloudStatus = descriptor.atIndex(8)?.stringValue ?? ""
-        let reliability = sampleRateReliability(kind: kind, cloudStatus: cloudStatus)
+        let reliability = sampleRateReliability(sampleRate: sampleRate, kind: kind, cloudStatus: cloudStatus)
         let source = DetectedAudioSource(
             appName: "Music",
             title: descriptor.atIndex(4)?.stringValue ?? "",
@@ -63,25 +66,14 @@ final class MusicSourceDetector: @unchecked Sendable {
             sampleRateNote: reliability.note
         )
 
-        return .playing(source)
+        return .playing(source, position: descriptor.atIndex(10)?.doubleValue)
     }
 
-    func scanTracks(scope: MusicLibraryCacheScope) -> MusicLibraryTrackScanResult {
+    func scanCurrentView() -> MusicLibraryTrackScanResult {
         guard isMusicRunning else {
             return .inactive("Music is not running")
         }
-
-        let script: NSAppleScript?
-        switch scope {
-        case .currentView:
-            script = currentViewScanScript
-        case .currentAlbum:
-            script = albumScanScript
-        case .currentPlaylist:
-            script = playlistScanScript
-        }
-
-        guard let script else {
+        guard let script = currentViewScanScript else {
             return .failed("Unable to prepare Music library scan")
         }
 
@@ -91,7 +83,7 @@ final class MusicSourceDetector: @unchecked Sendable {
             return scriptFailureResult(from: errorInfo).libraryScanResult
         }
 
-        return parseTrackScan(descriptor, requestedScope: scope)
+        return parseTrackScan(descriptor, requestedScope: .currentView)
     }
 
     func capturePlaybackSnapshot() -> MusicPlaybackSnapshot? {
@@ -106,11 +98,13 @@ final class MusicSourceDetector: @unchecked Sendable {
             return nil
         }
 
-        return MusicPlaybackSnapshot(
+        let snapshot = MusicPlaybackSnapshot(
             playerState: descriptor.atIndex(1)?.stringValue ?? "stopped",
             persistentID: descriptor.atIndex(2)?.stringValue ?? "",
             playerPosition: descriptor.atIndex(3)?.doubleValue ?? 0
         )
+        guard snapshot.playerState == "stopped" || !snapshot.persistentID.isEmpty else { return nil }
+        return snapshot
     }
 
     func playTrack(
@@ -139,85 +133,36 @@ final class MusicSourceDetector: @unchecked Sendable {
         return errorInfo.flatMap(scriptErrorMessage)
     }
 
-    func restorePlayback(_ snapshot: MusicPlaybackSnapshot?) {
-        guard isMusicRunning else {
-            return
-        }
-
-        guard let snapshot else {
-            stopPlayback()
-            return
-        }
-
+    func restorePlayback(_ snapshot: MusicPlaybackSnapshot) -> String? {
+        guard isMusicRunning else { return "Music is not running" }
         guard let script = NSAppleScript(source: Self.restorePlaybackScriptSource(snapshot: snapshot)) else {
-            stopPlayback()
-            return
+            return "Unable to prepare playback restoration"
         }
 
         var errorInfo: NSDictionary?
         _ = script.executeAndReturnError(&errorInfo)
-    }
-
-    private func stopPlayback() {
-        guard let script = NSAppleScript(source: Self.stopPlaybackScriptSource) else {
-            return
-        }
-
-        var errorInfo: NSDictionary?
-        _ = script.executeAndReturnError(&errorInfo)
+        return errorInfo.flatMap(scriptErrorMessage)
     }
 
     var isMusicRunning: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: musicBundleIdentifier).isEmpty
     }
 
-    private static let detectorScriptSource = """
+    static let detectorScriptSource = trackSnapshotHandlerSource + """
+
         tell application "Music"
             set playerState to player state as text
-            if playerState is not "playing" then
-                return {playerState, 0, 0, "", "", "", "", "", ""}
-            end if
-
-            set theTrack to current track
-            set trackSampleRate to 0
-            set trackBitRate to 0
-            set trackName to ""
-            set trackArtist to ""
-            set trackAlbum to ""
-            set trackKind to ""
-            set trackCloudStatus to ""
-            set trackPersistentID to ""
-
+            if playerState is not "playing" then return {playerState}
+            set trackData to my losslessSwitcherTrackSnapshot(current track)
+            set trackPosition to 0
             try
-                set trackSampleRate to sample rate of theTrack
+                set trackPosition to player position
             end try
-            try
-                set trackBitRate to bit rate of theTrack
-            end try
-            try
-                set trackName to name of theTrack
-            end try
-            try
-                set trackArtist to artist of theTrack
-            end try
-            try
-                set trackAlbum to album of theTrack
-            end try
-            try
-                set trackKind to kind of theTrack
-            end try
-            try
-                set trackCloudStatus to cloud status of theTrack as text
-            end try
-            try
-                set trackPersistentID to persistent ID of theTrack
-            end try
-
-            return {playerState, trackSampleRate, trackBitRate, trackName, trackArtist, trackAlbum, trackKind, trackCloudStatus, trackPersistentID}
+            return {playerState} & trackData & {trackPosition}
         end tell
         """
 
-    private static let playbackSnapshotScriptSource = """
+    static let playbackSnapshotScriptSource = """
         tell application "Music"
             set playerStateText to player state as text
             set trackPersistentID to ""
@@ -237,16 +182,21 @@ final class MusicSourceDetector: @unchecked Sendable {
     private static let stopPlaybackScriptSource = """
         tell application "Music"
             stop
+            repeat 20 times
+                if (player state as text) is "stopped" then return "ok"
+                delay 0.05
+            end repeat
+            error "Music did not stop"
         end tell
         """
 
-    private static func playTrackScriptSource(
+    static func playTrackScriptSource(
         persistentID: String,
         confirmationTimeout: TimeInterval,
         settleDuration: TimeInterval
     ) -> String {
-        let timeout = String(format: "%.2f", confirmationTimeout)
-        let settle = String(format: "%.2f", settleDuration)
+        let attempts = max(1, Int(ceil(confirmationTimeout / 0.05)))
+        let settleChecks = max(1, Int(ceil(settleDuration / 0.05)))
 
         return """
         tell application "Music"
@@ -272,17 +222,17 @@ final class MusicSourceDetector: @unchecked Sendable {
             end try
             delay 0.05
             play targetTrack once true
-            set startedAt to current date
-            set matchedAt to missing value
-            repeat while ((current date) - startedAt) < \(timeout)
+            set matchedChecks to 0
+            repeat \(attempts) times
                 try
                     if persistent ID of current track is "\(persistentID)" and (player state as text) is "playing" then
-                        if matchedAt is missing value then set matchedAt to current date
-                        if player position is greater than 0.12 then return "ok"
-                        if ((current date) - matchedAt) >= \(settle) then return "ok"
+                        if matchedChecks >= \(settleChecks) then return "ok"
+                        set matchedChecks to matchedChecks + 1
                     else
-                        set matchedAt to missing value
+                        set matchedChecks to 0
                     end if
+                on error
+                    set matchedChecks to 0
                 end try
                 delay 0.05
             end repeat
@@ -292,7 +242,8 @@ final class MusicSourceDetector: @unchecked Sendable {
         """
     }
 
-    private static func restorePlaybackScriptSource(snapshot: MusicPlaybackSnapshot) -> String {
+    static func restorePlaybackScriptSource(snapshot: MusicPlaybackSnapshot) -> String {
+        guard snapshot.playerState != "stopped" else { return stopPlaybackScriptSource }
         let persistentID = snapshot.persistentID.escapedForAppleScriptString
         let playerState = snapshot.playerState.escapedForAppleScriptString
         let playerPosition = max(snapshot.playerPosition, 0)
@@ -304,27 +255,26 @@ final class MusicSourceDetector: @unchecked Sendable {
             end try
             delay 0.08
 
-            if "\(persistentID)" is not "" then
+            try
+                set targetTrack to first track of current playlist whose persistent ID is "\(persistentID)"
+            on error
+                set targetTrack to first track of library playlist 1 whose persistent ID is "\(persistentID)"
+            end try
+            play targetTrack
+            repeat 40 times
+                set isOriginal to false
                 try
-                    set targetTrack to first track of current playlist whose persistent ID is "\(persistentID)"
-                    play targetTrack
-                on error
-                    try
-                        set targetTrack to first track of library playlist 1 whose persistent ID is "\(persistentID)"
-                        play targetTrack
-                    end try
+                    set isOriginal to (persistent ID of current track is "\(persistentID)")
                 end try
-
-                try
+                if isOriginal and (player state as text) is "playing" then
+                    if "\(playerState)" is "paused" then pause
                     set player position to \(playerPosition)
-                end try
-            end if
-
-            if "\(playerState)" is "paused" then
-                pause
-            else if "\(playerState)" is "stopped" then
-                stop
-            end if
+                    return "ok"
+                end if
+                delay 0.05
+            end repeat
+            if "\(playerState)" is "paused" then stop
+            error "Music did not return to the original track"
         end tell
         """
     }
@@ -371,52 +321,7 @@ final class MusicSourceDetector: @unchecked Sendable {
         end losslessSwitcherTrackSnapshot
         """
 
-    private static let playlistScanScriptSource = trackSnapshotHandlerSource + """
-
-        tell application "Music"
-            try
-                set targetPlaylist to current playlist
-            on error
-                set targetPlaylist to view of front browser window
-            end try
-            set playlistName to name of targetPlaylist
-            set totalCount to count of tracks of targetPlaylist
-            set scannedCount to 0
-            set scanLimit to 1000
-            set snapshots to {}
-
-            repeat with trackIndex from 1 to totalCount
-                if scannedCount is greater than or equal to scanLimit then exit repeat
-                set theTrack to track trackIndex of targetPlaylist
-                set end of snapshots to my losslessSwitcherTrackSnapshot(theTrack)
-                set scannedCount to scannedCount + 1
-            end repeat
-
-            return {"ok", "currentPlaylist", playlistName, totalCount, scannedCount, snapshots}
-        end tell
-        """
-
-    private static let currentViewScanScriptSource = trackSnapshotHandlerSource + """
-
-        on losslessSwitcherAlbumMetadata(theTrack)
-            tell application "Music"
-                set trackAlbum to ""
-                set trackArtist to ""
-                set trackAlbumArtist to ""
-                try
-                    set trackAlbum to album of theTrack
-                end try
-                try
-                    set trackArtist to artist of theTrack
-                end try
-                try
-                    set trackAlbumArtist to album artist of theTrack
-                end try
-                if trackAlbumArtist is "" then set trackAlbumArtist to trackArtist
-
-                return {trackAlbum, trackArtist, trackAlbumArtist}
-            end tell
-        end losslessSwitcherAlbumMetadata
+    static let currentViewScanScriptSource = trackSnapshotHandlerSource + """
 
         tell application "Music"
             set targetPlaylist to missing value
@@ -455,137 +360,52 @@ final class MusicSourceDetector: @unchecked Sendable {
             if playlistIdentity contains "library" or playlistIdentity contains "Library" then set playlistLooksLibrary to true
             if playlistIdentity contains "Purchased" then set playlistLooksLibrary to true
 
-            set targetAlbum to ""
-            set targetAlbumArtist to ""
-            set targetTrackCount to 0
-            if seedTrack is not missing value then
-                set seedMetadata to my losslessSwitcherAlbumMetadata(seedTrack)
-                set targetAlbum to item 1 of seedMetadata
-                set targetAlbumArtist to item 3 of seedMetadata
-                try
-                    set targetTrackCount to track count of seedTrack
-                end try
-            end if
-
-            set totalCount to count of tracks of targetPlaylist
-            set scanLimit to 1000
-            set playlistScannedCount to 0
-            set albumScannedCount to 0
-            set albumMatchingCount to 0
-            set playlistSnapshots to {}
-            set albumSnapshots to {}
-
-            repeat with trackIndex from 1 to totalCount
-                set theTrack to track trackIndex of targetPlaylist
-
-                if not playlistLooksLibrary and playlistScannedCount is less than scanLimit then
-                    set end of playlistSnapshots to my losslessSwitcherTrackSnapshot(theTrack)
-                    set playlistScannedCount to playlistScannedCount + 1
-                end if
-
-                if targetAlbum is not "" then
-                    set trackMetadata to my losslessSwitcherAlbumMetadata(theTrack)
-                    set trackAlbum to item 1 of trackMetadata
-                    set trackArtist to item 2 of trackMetadata
-                    set trackAlbumArtist to item 3 of trackMetadata
-
-                    if trackAlbum is targetAlbum then
-                        if targetAlbumArtist is "" or trackAlbumArtist is targetAlbumArtist or trackArtist is targetAlbumArtist then
-                            set albumMatchingCount to albumMatchingCount + 1
-                            if albumScannedCount is less than scanLimit then
-                                set end of albumSnapshots to my losslessSwitcherTrackSnapshot(theTrack)
-                                set albumScannedCount to albumScannedCount + 1
-                            end if
-                        end if
-                    end if
-                end if
-            end repeat
-
-            set shouldCacheAlbum to false
-            if targetAlbum is not "" and albumMatchingCount is greater than 0 then
-                if totalCount is albumMatchingCount then set shouldCacheAlbum to true
-                if targetTrackCount is greater than 0 and totalCount is less than or equal to targetTrackCount then set shouldCacheAlbum to true
-                if playlistLooksLibrary then set shouldCacheAlbum to true
-            end if
-
-            if shouldCacheAlbum then
-                return {"ok", "currentAlbum", targetAlbum, albumMatchingCount, albumScannedCount, albumSnapshots}
-            end if
-
-            return {"ok", "currentPlaylist", playlistName, totalCount, playlistScannedCount, playlistSnapshots}
-        end tell
-        """
-
-    private static let albumScanScriptSource = trackSnapshotHandlerSource + """
-
-        tell application "Music"
-            try
-                set seedTrack to current track
-            on error
-                try
-                    set seedTrack to item 1 of selection of front browser window
-                on error
-                    return {"error", "Select or play a track from the album first", "", 0, 0, {}}
-                end try
-            end try
-
-            set targetAlbum to ""
-            set targetAlbumArtist to ""
-            try
-                set targetAlbum to album of seedTrack
-            end try
-            try
-                set targetAlbumArtist to album artist of seedTrack
-            end try
-            if targetAlbumArtist is "" then
-                try
-                    set targetAlbumArtist to artist of seedTrack
-                end try
-            end if
-            if targetAlbum is "" then
-                return {"error", "Current track has no album metadata", "", 0, 0, {}}
-            end if
-
-            try
-                set targetPlaylist to current playlist
-            on error
-                set targetPlaylist to view of front browser window
-            end try
-            set totalCount to count of tracks of targetPlaylist
-            set matchingCount to 0
-            set scannedCount to 0
             set scanLimit to 1000
             set snapshots to {}
+            set targetAlbum to ""
+            set targetArtist to ""
 
-            repeat with trackIndex from 1 to totalCount
-                set theTrack to track trackIndex of targetPlaylist
-                set trackAlbum to ""
-                set trackArtist to ""
-                set trackAlbumArtist to ""
-
-                try
-                    set trackAlbum to album of theTrack
-                end try
-                if trackAlbum is targetAlbum then
+            if playlistLooksLibrary then
+                if seedTrack is not missing value then
                     try
-                        set trackArtist to artist of theTrack
+                        set targetAlbum to album of seedTrack
+                        set targetArtist to album artist of seedTrack
+                        if targetArtist is "" then set targetArtist to artist of seedTrack
                     end try
+                end if
+                if targetAlbum is "" then return {"error", "Select a track from an album in Music first"}
+                set albumTracks to every track of targetPlaylist whose album is targetAlbum
+                set matchingCount to 0
+                repeat with theTrack in albumTracks
+                    set trackArtist to ""
                     try
-                        set trackAlbumArtist to album artist of theTrack
+                        set trackArtist to album artist of theTrack
+                        if trackArtist is "" then set trackArtist to artist of theTrack
                     end try
-                    if trackAlbumArtist is "" then set trackAlbumArtist to trackArtist
-
-                    if targetAlbumArtist is "" or trackAlbumArtist is targetAlbumArtist or trackArtist is targetAlbumArtist then
+                    if targetArtist is "" or trackArtist is targetArtist then
                         set matchingCount to matchingCount + 1
-                        if scannedCount is less than scanLimit then
-                            set end of snapshots to my losslessSwitcherTrackSnapshot(theTrack)
-                            set scannedCount to scannedCount + 1
+                        if matchingCount is less than or equal to scanLimit then
+                            set end of snapshots to my losslessSwitcherTrackSnapshot(contents of theTrack)
                         end if
                     end if
-                end if
-            end repeat
+                end repeat
+                return {"ok", "currentAlbum", targetAlbum, matchingCount, count of snapshots, snapshots}
+            end if
 
-            return {"ok", "currentAlbum", targetAlbum, matchingCount, scannedCount, snapshots}
+            set totalCount to count of tracks of targetPlaylist
+            set scannedCount to totalCount
+            if scannedCount is greater than scanLimit then set scannedCount to scanLimit
+            set singleAlbum to totalCount is equal to scannedCount
+            repeat with trackIndex from 1 to scannedCount
+                set trackData to my losslessSwitcherTrackSnapshot(track trackIndex of targetPlaylist)
+                set end of snapshots to trackData
+                if trackIndex is 1 then set targetAlbum to item 5 of trackData
+                if item 5 of trackData is not targetAlbum then set singleAlbum to false
+            end repeat
+            if singleAlbum and targetAlbum is not "" then
+                return {"ok", "currentAlbum", targetAlbum, totalCount, scannedCount, snapshots}
+            end if
+            return {"ok", "currentPlaylist", playlistName, totalCount, scannedCount, snapshots}
         end tell
         """
 
@@ -677,14 +497,14 @@ final class MusicSourceDetector: @unchecked Sendable {
     }
 
     private func sampleRateReliability(
-        sampleRate: Double? = nil,
+        sampleRate: Double,
         kind: String,
         cloudStatus: String
     ) -> (isReliable: Bool, note: String?) {
-        if let sampleRate, sampleRate <= 0 {
+        if sampleRate <= 0 {
             return (
                 false,
-                "Music library metadata does not expose this track's sample rate before playback."
+                "Music has not reported this track's sample rate."
             )
         }
 
@@ -705,7 +525,7 @@ final class MusicSourceDetector: @unchecked Sendable {
 }
 
 private extension MusicDetectionResult {
-    var libraryScanResult: MusicLibraryTrackScanResult {
+    nonisolated var libraryScanResult: MusicLibraryTrackScanResult {
         switch self {
         case .inactive(let message):
             return .inactive(message)
@@ -718,7 +538,7 @@ private extension MusicDetectionResult {
 }
 
 private extension String {
-    var escapedForAppleScriptString: String {
+    nonisolated var escapedForAppleScriptString: String {
         replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
     }

@@ -10,9 +10,6 @@ struct LosslessSwitcherApp: App {
         let controller = LosslessSwitcherController()
         _controller = StateObject(wrappedValue: controller)
         MainWindowPresenter.configure(controller: controller)
-        if !controller.isMenuBarOnlyModeEnabled {
-            MainWindowPresenter.showMainWindowSoon(force: false)
-        }
     }
 
     var body: some Scene {
@@ -60,7 +57,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        MainWindowPresenter.controller?.start()
         MainWindowPresenter.presentInitialWindowIfNeeded()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard MainWindowPresenter.controller?.prepareForTermination() == true else {
+            return .terminateNow
+        }
+        // A stalled Music Apple event must not block logout indefinitely.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7) {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        _ = MainWindowPresenter.controller?.prepareForTermination()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -75,13 +88,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 enum MainWindowPresenter {
-    @MainActor private static var controller: LosslessSwitcherController?
+    @MainActor private(set) static var controller: LosslessSwitcherController?
     @MainActor private static var window: NSWindow?
     @MainActor private static var windowDelegate: MainWindowDelegate?
 
     @MainActor
     static func configure(controller: LosslessSwitcherController) {
         self.controller = controller
+        controller.onMenuBarModeChanged = { applyUserPreferences() }
         applyUserPreferences()
     }
 
@@ -196,12 +210,11 @@ enum MainWindowPresenter {
     @MainActor
     private static func closeMainWindow() {
         window?.close()
-        NSApplication.shared.windows.forEach { $0.close() }
     }
 
     @MainActor
     static func mainWindowDidClose() {
-        applyUserPreferences()
+        DispatchQueue.main.async { applyUserPreferences() }
     }
 }
 

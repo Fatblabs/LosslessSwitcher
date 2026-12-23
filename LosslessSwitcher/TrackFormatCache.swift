@@ -1,6 +1,6 @@
 import Foundation
 
-struct CachedTrackFormat: Codable, Hashable, Sendable {
+nonisolated struct CachedTrackFormat: Codable, Hashable, Sendable {
     let key: String
     let title: String
     let artist: String
@@ -23,16 +23,12 @@ struct CachedTrackFormat: Codable, Hashable, Sendable {
 final class TrackFormatCache {
     private let maximumEntryCount = 10_000
     private let fileURL: URL
+    private let writer = DispatchQueue(label: "LosslessSwitcher.CacheWriter", qos: .utility)
     private var entries: [String: CachedTrackFormat] = [:]
 
-    init() {
-        let supportDirectory = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        )[0]
-        .appendingPathComponent("LosslessSwitcher", isDirectory: true)
-
-        fileURL = supportDirectory.appendingPathComponent("track-format-cache.json")
+    init(fileURL: URL = URL.applicationSupportDirectory
+        .appending(path: "LosslessSwitcher/track-format-cache.json")) {
+        self.fileURL = fileURL
         load()
     }
 
@@ -49,19 +45,26 @@ final class TrackFormatCache {
         return entry.detectedFormat
     }
 
+    func resolve(_ source: DetectedAudioSource) -> DetectedAudioSource {
+        guard let cached = format(for: source) else { return source }
+        if source.isSampleRateReliable {
+            guard abs(source.sampleRate - cached.sampleRate) < 0.5,
+                  source.bitDepth == nil, cached.bitDepth != nil else { return source }
+        }
+        return source.withConsoleFormat(cached)
+    }
+
+    func probeCandidates(in tracks: [DetectedAudioSource]) -> [DetectedAudioSource] {
+        var seen = Set<String>()
+        return tracks.filter {
+            !$0.isSampleRateReliable && !$0.persistentID.isEmpty
+                && seen.insert($0.persistentID).inserted && format(for: $0) == nil
+        }
+    }
+
     @discardableResult
     func store(_ source: DetectedAudioSource) -> Bool {
-        guard let nextEntry = cacheEntry(for: source) else {
-            return false
-        }
-
-        let changed = upsert(nextEntry)
-        if changed {
-            pruneIfNeeded()
-            save()
-        }
-
-        return changed
+        storeAll([source]) > 0
     }
 
     @discardableResult
@@ -86,15 +89,25 @@ final class TrackFormatCache {
         return changedCount
     }
 
-    func clear() {
+    func flush() {
+        writer.sync {}
+    }
+
+    func clear() throws {
+        flush()
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+        } catch CocoaError.fileNoSuchFile {
+            // The in-memory cache can exist without a backing file.
+        }
         entries.removeAll()
-        try? FileManager.default.removeItem(at: fileURL)
     }
 
     private func cacheEntry(for source: DetectedAudioSource) -> CachedTrackFormat? {
         guard source.isSampleRateReliable,
               source.formatSource != "Cached format",
-              source.sampleRate > 0,
+              source.formatSource != "Music metadata fallback",
+              source.sampleRate > 0, source.sampleRate < Double(Int.max),
               let key = source.cacheKey else {
             return nil
         }
@@ -112,6 +125,10 @@ final class TrackFormatCache {
     }
 
     private func upsert(_ nextEntry: CachedTrackFormat) -> Bool {
+        if entries[nextEntry.key]?.source == "CoreAudio decoder",
+           nextEntry.source != "CoreAudio decoder" {
+            return false
+        }
         if let existingEntry = entries[nextEntry.key],
            existingEntry.title == nextEntry.title,
            existingEntry.artist == nextEntry.artist,
@@ -131,23 +148,25 @@ final class TrackFormatCache {
             return
         }
 
-        entries = decodedEntries
+        // Older probes promoted unconfirmed streaming metadata on timeout.
+        entries = decodedEntries.filter { key, value in
+            key == value.key && value.source != "Music metadata fallback"
+                && value.sampleRate > 0 && value.sampleRate < Double(Int.max)
+        }
         pruneIfNeeded()
     }
 
     private func save() {
-        do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            let data = try encoder.encode(entries)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            // Cache writes are an optimization; playback switching should not fail if persistence does.
+        writer.async { [entries, fileURL] in
+            do {
+                try FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try JSONEncoder().encode(entries).write(to: fileURL, options: .atomic)
+            } catch {
+                NSLog("Could not save song memory: \(error.localizedDescription)")
+            }
         }
     }
 

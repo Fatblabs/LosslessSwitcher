@@ -1,6 +1,13 @@
 import Foundation
 
-nonisolated final class LiveConsoleAudioFormatMonitor: @unchecked Sendable {
+nonisolated protocol ProbeStream: AnyObject, Sendable {
+    var onFormat: (@Sendable (DetectedAudioFormat) -> Void)? { get set }
+    var onError: (@Sendable (String) -> Void)? { get set }
+    func startSynchronously()
+    func stop()
+}
+
+nonisolated final class LiveConsoleAudioFormatMonitor: ProbeStream, @unchecked Sendable {
     var onFormat: (@Sendable (DetectedAudioFormat) -> Void)?
     var onError: (@Sendable (String) -> Void)?
 
@@ -9,97 +16,82 @@ nonisolated final class LiveConsoleAudioFormatMonitor: @unchecked Sendable {
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
     private var buffer = Data()
-    private var lastFormatSignature: String?
-    private var lastError: String?
-    private var isStopping = false
+    private let includeQueue: Bool
+
+    init(includeQueue: Bool = false) {
+        self.includeQueue = includeQueue
+    }
 
     func start() {
-        queue.async { [weak self] in
-            self?.startLocked()
-        }
+        queue.async { [weak self] in self?.startLocked() }
+    }
+
+    func startSynchronously() {
+        queue.sync { startLocked() }
     }
 
     func stop() {
-        queue.async { [weak self] in
-            self?.stopLocked()
+        queue.sync {
+            let running = process
+            detach()
+            if running?.isRunning == true { running?.terminate() }
         }
+    }
+
+    private func detach() {
+        outputPipe?.fileHandleForReading.readabilityHandler = nil
+        errorPipe?.fileHandleForReading.readabilityHandler = nil
+        outputPipe = nil
+        errorPipe = nil
+        process = nil
+        buffer.removeAll()
     }
 
     private func startLocked() {
-        guard process == nil else {
-            return
-        }
-
-        isStopping = false
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-        process.arguments = [
-            "stream",
-            "--style",
-            "compact",
-            "--level",
-            "info",
-            "--predicate",
-            """
-            (process == "Music") AND (subsystem == "com.apple.coreaudio") AND (eventMessage CONTAINS[c] "ACAppleLosslessDecoder.cpp") AND (eventMessage CONTAINS[c] "Input format:")
-            """
+        guard process == nil else { return }
+        let output = Pipe()
+        let errors = Pipe()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        child.arguments = [
+            "stream", "--style", "ndjson", "--level", "info", "--predicate",
+            ConsoleAudioFormatDetector.predicate(includeQueue: includeQueue).predicateFormat
         ]
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
+        child.standardOutput = output
+        child.standardError = errors
+        process = child
+        outputPipe = output
+        errorPipe = errors
 
-        outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            self?.queue.async {
-                self?.consumeOutput(data)
-            }
-        }
-
-        errorPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            self?.queue.async {
-                self?.consumeError(data)
-            }
-        }
-
-        process.terminationHandler = { [weak self] process in
-            self?.queue.async {
-                self?.process = nil
-                self?.outputPipe = nil
-                self?.errorPipe = nil
-
-                if self?.isStopping == false, process.terminationStatus != 0 {
-                    self?.reportError("Live log monitor exited with status \(process.terminationStatus)")
+        for pipe in [output, errors] {
+            let isError = pipe === errors
+            pipe.fileHandleForReading.readabilityHandler = { [weak self, weak child] handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
                 }
-
-                self?.isStopping = false
+                self?.queue.async { [weak self, weak child] in
+                    guard let self, let child, self.process === child else { return }
+                    if isError { self.consumeError(data) } else { self.consumeOutput(data) }
+                }
             }
         }
 
+        child.terminationHandler = { [weak self] finished in
+            self?.queue.async { [weak self] in
+                // A delayed exit from an older stream must not detach its replacement.
+                guard let self, self.process === finished else { return }
+                self.detach()
+                self.onError?("Live log monitor exited with status \(finished.terminationStatus)")
+            }
+        }
         do {
-            try process.run()
-            self.process = process
-            self.outputPipe = outputPipe
-            self.errorPipe = errorPipe
+            try child.run()
         } catch {
-            reportError(error.localizedDescription)
+            detach()
+            onError?(error.localizedDescription)
         }
-    }
-
-    private func stopLocked() {
-        guard process != nil else {
-            return
-        }
-
-        isStopping = true
-        outputPipe?.fileHandleForReading.readabilityHandler = nil
-        errorPipe?.fileHandleForReading.readabilityHandler = nil
-        process?.terminate()
-        process = nil
-        outputPipe = nil
-        errorPipe = nil
-        buffer.removeAll(keepingCapacity: false)
     }
 
     private func consumeOutput(_ data: Data) {
@@ -112,11 +104,9 @@ nonisolated final class LiveConsoleAudioFormatMonitor: @unchecked Sendable {
             let lineData = buffer.prefix(upTo: newlineIndex)
             buffer.removeSubrange(...newlineIndex)
 
-            guard let line = String(data: lineData, encoding: .utf8) else {
-                continue
+            if let format = ConsoleAudioFormatParser.parseStreamLine(lineData) {
+                onFormat?(format)
             }
-
-            handleLine(line)
         }
     }
 
@@ -129,29 +119,6 @@ nonisolated final class LiveConsoleAudioFormatMonitor: @unchecked Sendable {
             return
         }
 
-        reportError(message)
-    }
-
-    private func handleLine(_ line: String) {
-        guard let format = ConsoleAudioFormatParser.parseStreamLine(line) else {
-            return
-        }
-
-        let signature = "\(Int(format.sampleRate.rounded()))-\(format.bitDepth ?? 0)-\(format.source)"
-        guard signature != lastFormatSignature else {
-            return
-        }
-
-        lastFormatSignature = signature
-        onFormat?(format)
-    }
-
-    private func reportError(_ message: String) {
-        guard message != lastError else {
-            return
-        }
-
-        lastError = message
         onError?(message)
     }
 }

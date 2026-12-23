@@ -11,9 +11,7 @@ This project was inspired by the idea and functionality of [vincentneo/LosslessS
 ---
 ## Security
 
-LosslessSwitcher releases include automated VirusTotal scanning during the release process to help improve user safety and peace of mind.
-
-Release builds are automatically checked before distribution so users can verify downloaded builds with greater confidence.
+The [release workflow](.github/workflows/macos-release.yml) packages an ad-hoc signed app with a separate SHA-256 checksum. The app is not Developer ID signed or notarized. The separate [VirusTotal workflow](.github/workflows/virustotal-scan-manual-only.yml) runs manually on repository files, not on release archives.
 
 ## Download
 
@@ -26,14 +24,7 @@ The recommended way to install LosslessSwitcher is from the GitHub **Releases** 
 5. Move **LosslessSwitcher.app** to your **Applications** folder.
 6. Launch the app and allow any required macOS permissions.
 
-If macOS blocks the app because it is from an unidentified developer:
-
-1. Open **System Settings**.
-2. Go to **Privacy & Security**.
-3. Scroll to the security warning for LosslessSwitcher.
-4. Click **Open Anyway**.
-
-Developers can also build the project from source using Xcode. See **Build from Source** below.
+If macOS blocks the app, see **Build from Source** below.
 
 ---
 
@@ -116,7 +107,7 @@ Actual support depends on your DAC, audio interface, or output device.
 
 ## Requirements
 
-- macOS with SwiftUI menu bar app support
+- macOS 15 or later for release archives (14.6 or later for local Xcode builds)
 - Apple Music app
 - A DAC, audio interface, or output device with multiple supported sample rates
 - Apple Music Automation permission
@@ -158,6 +149,12 @@ The live format monitor uses `/usr/bin/log stream` to read relevant Apple Music/
 
 For manual control, use the **Manual Rate** section to switch to any supported rate reported by the current default output device.
 
+**Match Now** requests a one-time match even with Auto off. An unverified streaming rate is not applied. **Rate only** means the sample rate matches but the requested bit depth is different or unavailable.
+
+**Cache Current View** reads up to 1,000 entries from Music. For songs without reliable metadata or a cached format, it can briefly **play up to 200 distinct songs**, then attempts to restore the prior track, position and playback state. This can interrupt listening and change the queue. Unconfirmed tracks remain eligible for a later scan.
+
+On normal **Quit**, the app attempts to restore connected outputs it changed, provided they still match its last applied format. Closing the window is not quitting. Force Quit bypasses cleanup. Song memory persists until cleared.
+
 ---
 
 ## Build from Source
@@ -167,11 +164,11 @@ For normal users, download the latest app from the **Releases** tab instead. The
 1. Clone the repository:
 
    ```bash
-   git clone https://github.com/YOUR_USERNAME/YOUR_REPOSITORY_NAME.git
-   cd YOUR_REPOSITORY_NAME
+   git clone https://github.com/Fatblabs/LosslessSwitcher.git
+   cd LosslessSwitcher
    ```
 
-2. Open the project in Xcode.
+2. Open `LosslessSwitcher.xcodeproj` in Xcode.
 
 3. Select the **LosslessSwitcher** scheme.
 
@@ -184,6 +181,16 @@ For normal users, download the latest app from the **Releases** tab instead. The
 5. Start playing music in Apple Music.
 
 6. Click **Request Music Access** or **Match Now** if the app does not detect the current track immediately.
+
+### Regression tests
+
+Run `swift test` from the repository root on macOS with Swift 6.2 or later. The tests compile the Music scripts without executing them, simulate playback and DAC changes, and use temporary song memory. They do not verify actual Apple Music log availability or hardware behavior.
+
+### Release workflow
+
+- **Preview:** In GitHub Actions, select **Build and Release macOS App** and **Run workflow**. Enter a numeric version such as `1.2.0` (default `0.0.0`). Download the ZIP and checksum from the run's artifacts. Manual runs never publish.
+- **Publish:** Push a new `vX.Y.Z` tag on the intended commit. After tests and universal build checks pass, the workflow creates a GitHub release with generated notes. It does not replace existing releases.
+- **Verify:** Place the ZIP and its `.sha256` file in the same folder. From that folder run `shasum -a 256 -c LosslessSwitcher-v1.2.0-macOS.zip.sha256`, substituting the downloaded filename.
 
 ---
 

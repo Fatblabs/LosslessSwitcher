@@ -303,11 +303,7 @@ struct ContentView: View {
     }
 
     private func outputStatusTitle(for device: AudioDevice) -> String {
-        guard let source = controller.currentSource else {
-            return "Standby"
-        }
-
-        return abs(device.currentSampleRate - source.sampleRate) < 1 ? "Matched" : "Different"
+        device.matchStatus(for: controller.currentSource, preference: controller.bitDepthPreference)
     }
 
     private func outputStatusIcon(for device: AudioDevice) -> String {
@@ -371,6 +367,7 @@ struct MemoryControlsView: View {
             CacheControlRow(count: controller.cachedTrackCount) {
                 controller.clearFormatCache()
             }
+            .disabled(controller.isLibraryCacheScanInProgress)
         }
     }
 }
@@ -608,7 +605,7 @@ private struct FormatReadout: View {
 
     private var bitDepthText: String {
         guard let bitDepth else {
-            return "bit depth preserved"
+            return "bit depth unknown"
         }
 
         return "\(bitDepth)-bit"

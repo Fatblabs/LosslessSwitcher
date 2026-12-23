@@ -21,6 +21,7 @@ struct AudioSampleRateRange: Hashable, Identifiable, Sendable {
 
 struct AudioDevice: Identifiable, Hashable, Sendable {
     let id: AudioObjectID
+    let uid: String
     let name: String
     let isDefaultOutput: Bool
     let currentSampleRate: Double
@@ -29,6 +30,16 @@ struct AudioDevice: Identifiable, Hashable, Sendable {
 
     func supports(sampleRate: Double) -> Bool {
         supportedSampleRates.contains { $0.contains(sampleRate) }
+    }
+
+    func matchStatus(for source: DetectedAudioSource?, preference: BitDepthPreference) -> String {
+        guard let source else { return "Standby" }
+        guard source.isSampleRateReliable else { return "Resolving" }
+        guard abs(currentSampleRate - source.sampleRate) < 0.5 else { return "Different" }
+        if let requested = preference.targetBitDepth ?? source.bitDepth, currentBitDepth != requested {
+            return "Rate only"
+        }
+        return "Matched"
     }
 }
 
@@ -53,6 +64,10 @@ struct DetectedAudioSource: Hashable, Sendable {
 
     var displayArtist: String {
         artist.isEmpty ? appName : artist
+    }
+
+    var awaitsDecoder: Bool {
+        !isSampleRateReliable || formatSource == "CoreMedia AudioQueue"
     }
 
     var sourceDetail: String {
@@ -130,7 +145,7 @@ struct SwitchLogEntry: Identifiable, Hashable, Sendable {
     let isError: Bool
 }
 
-enum MusicLibraryCacheScope: String, Identifiable, Sendable {
+nonisolated enum MusicLibraryCacheScope: String, Identifiable, Sendable {
     case currentView
     case currentAlbum
     case currentPlaylist
@@ -165,13 +180,14 @@ enum MusicLibraryTrackScanResult: Hashable, Sendable {
     case failed(String)
 }
 
-struct MusicPlaybackSnapshot: Hashable, Sendable {
+nonisolated struct MusicPlaybackSnapshot: Hashable, Sendable {
     let playerState: String
     let persistentID: String
     let playerPosition: Double
 }
 
 func sampleRateLabel(_ sampleRate: Double) -> String {
+    guard sampleRate > 0, sampleRate < Double(Int.max) else { return "Unknown" }
     let khz = sampleRate / 1_000
     if abs(khz.rounded() - khz) < 0.01 {
         return "\(Int(khz.rounded())) kHz"

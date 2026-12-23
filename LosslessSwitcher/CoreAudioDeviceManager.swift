@@ -7,6 +7,7 @@ enum CoreAudioDeviceError: LocalizedError {
     case commandFailed(String, OSStatus)
     case unsupportedSampleRate(Double, String)
     case outputDeviceUnavailable
+    case deviceUnavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -18,11 +19,200 @@ enum CoreAudioDeviceError: LocalizedError {
             return "\(deviceName) does not report support for \(sampleRateLabel(sampleRate))."
         case .outputDeviceUnavailable:
             return "No default output device is available."
+        case .deviceUnavailable(let deviceName):
+            return "\(deviceName) is no longer available."
         }
     }
 }
 
+protocol AudioHardware {
+    func defaultOutputDevice() throws -> AudioDevice
+    func outputDevices() throws -> [AudioDevice]
+    func outputStreamIDs(for deviceID: AudioObjectID) throws -> [AudioObjectID]
+    func physicalFormat(for streamID: AudioObjectID) throws -> AudioStreamBasicDescription
+    func availablePhysicalFormats(for streamID: AudioObjectID) throws -> [AudioStreamRangedDescription]
+    func setNominalSampleRate(_ sampleRate: Double, for deviceID: AudioObjectID) throws
+    func setPhysicalFormatIfNeeded(_ format: AudioStreamBasicDescription, for streamID: AudioObjectID) throws -> Bool
+}
+
+private struct AudioOutputFormatSnapshot {
+    let deviceUID: String
+    let nominalSampleRate: Double
+    let physicalFormats: [AudioObjectID: AudioStreamBasicDescription]
+
+    func matches(_ device: AudioDevice) -> Bool {
+        device.uid == deviceUID && abs(device.currentSampleRate - nominalSampleRate) < 0.5
+    }
+}
+
 final class CoreAudioDeviceManager {
+    private struct OutputChange {
+        let original: AudioOutputFormatSnapshot
+        let applied: AudioOutputFormatSnapshot
+    }
+
+    private var changes: [String: OutputChange] = [:]
+    private let hardware: AudioHardware
+
+    init(hardware: AudioHardware = SystemAudioHardware()) {
+        self.hardware = hardware
+    }
+
+    func defaultOutputDevice() throws -> AudioDevice {
+        try hardware.defaultOutputDevice()
+    }
+
+    func restoreOutputs() {
+        guard !changes.isEmpty else { return }
+        defer { changes.removeAll() }
+        for device in (try? hardware.outputDevices()) ?? [] {
+            guard let change = changes[device.uid], change.applied.matches(device) else { continue }
+            do {
+                let streams = try hardware.outputStreamIDs(for: device.id)
+                // A different format means someone else took control after our last write.
+                guard change.applied.physicalFormats.allSatisfy({ id, target in
+                    !streams.contains(id) || (try? hardware.physicalFormat(for: id).isSameFormat(as: target)) == true
+                }) else { continue }
+                if !change.original.matches(device) {
+                    try hardware.setNominalSampleRate(change.original.nominalSampleRate, for: device.id)
+                }
+                for id in streams where change.applied.physicalFormats[id] != nil {
+                    guard let original = change.original.physicalFormats[id] else { continue }
+                    _ = try hardware.setPhysicalFormatIfNeeded(original, for: id)
+                }
+            } catch {
+                NSLog("Could not restore \(device.name): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func apply(to expected: AudioDevice, sampleRate: Double, preferredBitDepth: Int?) throws -> Bool {
+        let device = try defaultOutputDevice()
+        guard device.uid == expected.uid, !device.uid.isEmpty, device.currentSampleRate > 0 else {
+            throw CoreAudioDeviceError.deviceUnavailable(expected.name)
+        }
+        guard device.supports(sampleRate: sampleRate) else {
+            throw CoreAudioDeviceError.unsupportedSampleRate(sampleRate, device.name)
+        }
+
+        let streams = try hardware.outputStreamIDs(for: device.id)
+        var formats: [AudioObjectID: AudioStreamBasicDescription] = [:]
+        for id in streams {
+            formats[id] = try? hardware.physicalFormat(for: id)
+        }
+        let original = changes[device.uid]?.original ?? AudioOutputFormatSnapshot(
+            deviceUID: device.uid,
+            nominalSampleRate: device.currentSampleRate, physicalFormats: formats
+        )
+        var changed = false
+        var targets = changes[device.uid]?.applied.physicalFormats ?? [:]
+        // Even if a later stream fails, a successful nominal write must be reversible.
+        defer {
+            if changed {
+                let applied = AudioOutputFormatSnapshot(
+                    deviceUID: device.uid,
+                    nominalSampleRate: sampleRate, physicalFormats: targets
+                )
+                changes[device.uid] = OutputChange(original: original, applied: applied)
+            }
+        }
+        if abs(device.currentSampleRate - sampleRate) > 0.5 {
+            try hardware.setNominalSampleRate(sampleRate, for: device.id)
+            for id in targets.keys {
+                targets[id]?.mSampleRate = sampleRate
+            }
+            changed = true
+        }
+
+        if let preferredBitDepth {
+            for id in streams {
+                guard let current = formats[id], original.physicalFormats[id] != nil,
+                      let selected = bestPhysicalFormat(
+                        from: try hardware.availablePhysicalFormats(for: id),
+                        sampleRate: sampleRate,
+                        preferredBitDepth: preferredBitDepth,
+                        currentFormat: current
+                      ) else { continue }
+                var target = selected.mFormat
+                target.mSampleRate = sampleRate
+                if try hardware.setPhysicalFormatIfNeeded(target, for: id) {
+                    changed = true
+                    targets[id] = target
+                }
+            }
+        }
+
+        return changed
+    }
+
+    private func bestPhysicalFormat(
+        from descriptions: [AudioStreamRangedDescription],
+        sampleRate: Double,
+        preferredBitDepth: Int,
+        currentFormat: AudioStreamBasicDescription
+    ) -> AudioStreamRangedDescription? {
+        let candidates = descriptions.filter { description in
+            let format = description.mFormat
+            let rateMatches = description.mSampleRateRange.contains(sampleRate)
+                || abs(format.mSampleRate - sampleRate) < 0.5
+
+            return rateMatches
+                && format.mFormatID == kAudioFormatLinearPCM
+                && format.mBitsPerChannel > 0
+                && format.mChannelsPerFrame == currentFormat.mChannelsPerFrame
+        }
+
+        return candidates.max { lhs, rhs in
+            score(
+                lhs,
+                sampleRate: sampleRate,
+                preferredBitDepth: preferredBitDepth,
+                currentFormat: currentFormat
+            ) < score(
+                rhs,
+                sampleRate: sampleRate,
+                preferredBitDepth: preferredBitDepth,
+                currentFormat: currentFormat
+            )
+        }
+    }
+
+    private func score(
+        _ description: AudioStreamRangedDescription,
+        sampleRate: Double,
+        preferredBitDepth: Int,
+        currentFormat: AudioStreamBasicDescription
+    ) -> Int {
+        let format = description.mFormat
+        var score = 0
+
+        if abs(format.mSampleRate - sampleRate) < 0.5 {
+            score += 10
+        }
+
+        let bits = Int(format.mBitsPerChannel)
+        if bits == preferredBitDepth {
+            score += 5_000
+        } else if bits > preferredBitDepth {
+            score += 3_000 - min(bits - preferredBitDepth, 256)
+        } else {
+            score += max(0, 1_000 - (preferredBitDepth - bits))
+        }
+
+        if (format.mFormatFlags & kAudioFormatFlagIsFloat) == 0 {
+            score += 500
+        }
+
+        if format.mFormatFlags == currentFormat.mFormatFlags {
+            score += 100
+        }
+
+        return score
+    }
+
+}
+
+private struct SystemAudioHardware: AudioHardware {
     func defaultOutputDeviceID() throws -> AudioObjectID {
         var address = propertyAddress(kAudioHardwarePropertyDefaultOutputDevice)
 
@@ -50,21 +240,7 @@ final class CoreAudioDeviceManager {
     func outputDevices() throws -> [AudioDevice] {
         let defaultDeviceID = try? defaultOutputDeviceID()
         let deviceIDs = try allDeviceIDs()
-        var devices: [AudioDevice] = []
-
-        for deviceID in deviceIDs {
-            if let device = audioDevice(for: deviceID, defaultDeviceID: defaultDeviceID) {
-                devices.append(device)
-            }
-        }
-
-        return devices.sorted {
-            if $0.isDefaultOutput != $1.isDefaultOutput {
-                return $0.isDefaultOutput
-            }
-
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        }
+        return deviceIDs.compactMap { audioDevice(for: $0, defaultDeviceID: defaultDeviceID) }
     }
 
     func defaultOutputDevice() throws -> AudioDevice {
@@ -74,30 +250,6 @@ final class CoreAudioDeviceManager {
         }
 
         return device
-    }
-
-    func apply(sampleRate: Double, preferredBitDepth: Int?) throws -> Bool {
-        let device = try defaultOutputDevice()
-        guard device.supports(sampleRate: sampleRate) else {
-            throw CoreAudioDeviceError.unsupportedSampleRate(sampleRate, device.name)
-        }
-
-        var changed = false
-        if abs(device.currentSampleRate - sampleRate) > 0.5 {
-            try setNominalSampleRate(sampleRate, for: device.id)
-            changed = true
-        }
-
-        if let preferredBitDepth {
-            let formatChanged = try setBestOutputPhysicalFormat(
-                sampleRate: sampleRate,
-                preferredBitDepth: preferredBitDepth,
-                for: device.id
-            )
-            changed = changed || formatChanged
-        }
-
-        return changed
     }
 
     func setNominalSampleRate(_ sampleRate: Double, for deviceID: AudioObjectID) throws {
@@ -184,12 +336,14 @@ final class CoreAudioDeviceManager {
             selector: kAudioObjectPropertyName,
             scope: kAudioObjectPropertyScopeGlobal
         )) ?? "Unknown Output"
+        let uid = (try? deviceUID(for: deviceID)) ?? ""
         let currentRate = (try? nominalSampleRate(for: deviceID)) ?? 0
         let currentBitDepth = currentOutputBitDepth(for: streamIDs)
         let sampleRates = (try? availableNominalSampleRates(for: deviceID)) ?? []
 
         return AudioDevice(
             id: deviceID,
+            uid: uid,
             name: name,
             isDefaultOutput: deviceID == defaultDeviceID,
             currentSampleRate: currentRate,
@@ -198,7 +352,7 @@ final class CoreAudioDeviceManager {
         )
     }
 
-    private func outputStreamIDs(for deviceID: AudioObjectID) throws -> [AudioObjectID] {
+    func outputStreamIDs(for deviceID: AudioObjectID) throws -> [AudioObjectID] {
         var address = propertyAddress(kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeOutput)
 
         guard AudioObjectHasProperty(deviceID, &address) else {
@@ -236,6 +390,14 @@ final class CoreAudioDeviceManager {
         )
 
         return Double(sampleRate)
+    }
+
+    private func deviceUID(for deviceID: AudioObjectID) throws -> String {
+        try stringProperty(
+            objectID: deviceID,
+            selector: kAudioDevicePropertyDeviceUID,
+            scope: kAudioObjectPropertyScopeGlobal
+        )
     }
 
     private func availableNominalSampleRates(for deviceID: AudioObjectID) throws -> [AudioSampleRateRange] {
@@ -296,7 +458,7 @@ final class CoreAudioDeviceManager {
         return nil
     }
 
-    private func physicalFormat(for streamID: AudioObjectID) throws -> AudioStreamBasicDescription {
+    func physicalFormat(for streamID: AudioObjectID) throws -> AudioStreamBasicDescription {
         var address = propertyAddress(kAudioStreamPropertyPhysicalFormat)
 
         var format = AudioStreamBasicDescription()
@@ -309,7 +471,43 @@ final class CoreAudioDeviceManager {
         return format
     }
 
-    private func availablePhysicalFormats(for streamID: AudioObjectID) throws -> [AudioStreamRangedDescription] {
+    func setPhysicalFormatIfNeeded(
+        _ format: AudioStreamBasicDescription,
+        for streamID: AudioObjectID
+    ) throws -> Bool {
+        var address = propertyAddress(kAudioStreamPropertyPhysicalFormat)
+
+        guard AudioObjectHasProperty(streamID, &address) else {
+            return false
+        }
+
+        var settable = DarwinBoolean(false)
+        guard AudioObjectIsPropertySettable(streamID, &address, &settable) == noErr,
+              settable.boolValue else {
+            return false
+        }
+
+        if let current = try? physicalFormat(for: streamID),
+           current.isSameFormat(as: format) {
+            return false
+        }
+
+        var target = format
+        try check(
+            AudioObjectSetPropertyData(
+                streamID,
+                &address,
+                0,
+                nil,
+                UInt32(MemoryLayout<AudioStreamBasicDescription>.size),
+                &target
+            ),
+            "Set stream physical format"
+        )
+        return true
+    }
+
+    func availablePhysicalFormats(for streamID: AudioObjectID) throws -> [AudioStreamRangedDescription] {
         var address = propertyAddress(kAudioStreamPropertyAvailablePhysicalFormats)
 
         guard AudioObjectHasProperty(streamID, &address) else {
@@ -336,134 +534,6 @@ final class CoreAudioDeviceManager {
         return descriptions
     }
 
-    private func setBestOutputPhysicalFormat(
-        sampleRate: Double,
-        preferredBitDepth: Int,
-        for deviceID: AudioObjectID
-    ) throws -> Bool {
-        var changed = false
-
-        for streamID in try outputStreamIDs(for: deviceID) {
-            var address = propertyAddress(kAudioStreamPropertyPhysicalFormat)
-
-            guard AudioObjectHasProperty(streamID, &address) else {
-                continue
-            }
-
-            var settable = DarwinBoolean(false)
-            guard AudioObjectIsPropertySettable(streamID, &address, &settable) == noErr,
-                  settable.boolValue else {
-                continue
-            }
-
-            let current = try? physicalFormat(for: streamID)
-            guard let selected = bestPhysicalFormat(
-                from: try availablePhysicalFormats(for: streamID),
-                sampleRate: sampleRate,
-                preferredBitDepth: preferredBitDepth,
-                currentFormat: current
-            ) else {
-                continue
-            }
-
-            var target = selected.mFormat
-            target.mSampleRate = sampleRate
-
-            if let current,
-               abs(current.mSampleRate - target.mSampleRate) < 0.5,
-               current.mBitsPerChannel == target.mBitsPerChannel,
-               current.mFormatID == target.mFormatID,
-               current.mFormatFlags == target.mFormatFlags {
-                continue
-            }
-
-            try check(
-                AudioObjectSetPropertyData(
-                    streamID,
-                    &address,
-                    0,
-                    nil,
-                    UInt32(MemoryLayout<AudioStreamBasicDescription>.size),
-                    &target
-                ),
-                "Set stream physical format"
-            )
-            changed = true
-        }
-
-        return changed
-    }
-
-    private func bestPhysicalFormat(
-        from descriptions: [AudioStreamRangedDescription],
-        sampleRate: Double,
-        preferredBitDepth: Int,
-        currentFormat: AudioStreamBasicDescription?
-    ) -> AudioStreamRangedDescription? {
-        let candidates = descriptions.filter { description in
-            let format = description.mFormat
-            let rateMatches = description.mSampleRateRange.contains(sampleRate)
-                || abs(format.mSampleRate - sampleRate) < 0.5
-
-            return rateMatches
-                && format.mFormatID == kAudioFormatLinearPCM
-                && format.mBitsPerChannel > 0
-        }
-
-        return candidates.max { lhs, rhs in
-            score(
-                lhs,
-                sampleRate: sampleRate,
-                preferredBitDepth: preferredBitDepth,
-                currentFormat: currentFormat
-            ) < score(
-                rhs,
-                sampleRate: sampleRate,
-                preferredBitDepth: preferredBitDepth,
-                currentFormat: currentFormat
-            )
-        }
-    }
-
-    private func score(
-        _ description: AudioStreamRangedDescription,
-        sampleRate: Double,
-        preferredBitDepth: Int,
-        currentFormat: AudioStreamBasicDescription?
-    ) -> Int {
-        let format = description.mFormat
-        var score = 0
-
-        if abs(format.mSampleRate - sampleRate) < 0.5 {
-            score += 10_000
-        }
-
-        let bits = Int(format.mBitsPerChannel)
-        if bits == preferredBitDepth {
-            score += 5_000
-        } else if bits > preferredBitDepth {
-            score += 3_000 - min(bits - preferredBitDepth, 256)
-        } else {
-            score += max(0, 1_000 - (preferredBitDepth - bits))
-        }
-
-        if (format.mFormatFlags & kAudioFormatFlagIsFloat) == 0 {
-            score += 500
-        }
-
-        if let currentFormat {
-            if format.mChannelsPerFrame == currentFormat.mChannelsPerFrame {
-                score += 250
-            }
-
-            if format.mFormatFlags == currentFormat.mFormatFlags {
-                score += 100
-            }
-        }
-
-        return score
-    }
-
     private func check(_ status: OSStatus, _ command: String) throws {
         guard status == noErr else {
             throw CoreAudioDeviceError.commandFailed(command, status)
@@ -477,9 +547,22 @@ private extension AudioValueRange {
     }
 }
 
+private extension AudioStreamBasicDescription {
+    func isSameFormat(as other: AudioStreamBasicDescription) -> Bool {
+        abs(mSampleRate - other.mSampleRate) < 0.5
+            && mFormatID == other.mFormatID
+            && mFormatFlags == other.mFormatFlags
+            && mBytesPerPacket == other.mBytesPerPacket
+            && mFramesPerPacket == other.mFramesPerPacket
+            && mBytesPerFrame == other.mBytesPerFrame
+            && mChannelsPerFrame == other.mChannelsPerFrame
+            && mBitsPerChannel == other.mBitsPerChannel
+    }
+}
+
 private extension OSStatus {
     var audioErrorDescription: String {
-        let bigEndian = UInt32(bitPattern: self).bigEndian
+        let bigEndian = UInt32(bitPattern: self)
         let text = [
             UInt8((bigEndian >> 24) & 0xff),
             UInt8((bigEndian >> 16) & 0xff),
